@@ -164,7 +164,7 @@ A trace holds no rows and no error text, because an error can quote your data. T
 
 ### Let PipeHawk explain it
 
-[PipeHawk](https://chetan864.github.io/pipehawk/) is our free tool that explains failed jobs in plain English. Run it next to your data plane (`pip install pipehawk`, then `pipehawk api`, 0.7 or newer), and add this to the data plane's settings:
+[PipeHawk](https://chetan864.github.io/pipehawk/) is our free tool that explains failed jobs in plain English. Run it next to your data plane (`pip install pipehawk`, then `pipehawk api`, 0.8 or newer), and add this to the data plane's settings:
 
     [pipehawk]
     url = "http://127.0.0.1:8702"
