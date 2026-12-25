@@ -84,7 +84,9 @@ def _need(module, extra):
     try:
         return importlib.import_module(module)
     except ImportError:
-        raise SystemExit(f"This connection needs one more package. Run: pip install \"rowhawk[{extra}]\"") from None
+        name = {"postgres": "psycopg[binary]", "redshift": "redshift-connector", "snowflake": "snowflake-connector-python",
+                "bigquery": "google-cloud-bigquery"}.get(extra, extra)
+        raise SystemExit(f"This connection needs one more package. Run: pip install \"{name}\"") from None
 
 
 def connect(kind, s):

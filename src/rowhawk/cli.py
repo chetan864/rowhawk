@@ -62,7 +62,7 @@ def cmd_demo(a):
     try:
         import duckdb  # noqa: F401
     except ImportError:
-        raise SystemExit('The demo needs one more package. Run: pip install "rowhawk[duckdb]"') from None
+        raise SystemExit('The demo needs one more package. Run: pip install duckdb') from None
     import tempfile
     import threading
 

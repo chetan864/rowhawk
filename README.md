@@ -5,7 +5,7 @@
 One engine reads a control table: what to read, how to join it, where to write it. It runs ETL on Spark and ELT inside your warehouse, on the cloud you already use.
 
 ```
-pip install "rowhawk[duckdb]"
+pip install "rowhawk[duckdb] @ https://github.com/chetan864/rowhawk/archive/refs/heads/main.zip"
 rowhawk demo
 ```
 
@@ -80,7 +80,7 @@ Functions you can use: SUM, COUNT, AVG, MIN, MAX, COALESCE, UPPER, LOWER, TRIM, 
 | ELT | DuckDB, Postgres | Yes, on the real thing |
 | ELT | Snowflake | With Snowflake's own connector and a local stand-in. Not on a Snowflake account yet |
 | ELT | Redshift | Its SQL runs on Postgres. Not on a Redshift cluster yet |
-| ELT | BigQuery | See the "BigQuery" job in this repository's tests. Not on a Google account yet |
+| ELT | BigQuery | With Google's own library and a local stand-in. Not on a Google account yet |
 | ETL | Spark on one computer | Yes, Spark 3.5 and 4.0 |
 | ETL | AWS Glue 5.1 | The job script runs locally against a stand-in for S3. Not on AWS yet |
 | ETL | EMR, Dataproc, Databricks, Azure Synapse | Same Spark engine, starter files in `deploy/`. Not run there yet |
