@@ -48,4 +48,4 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install -e ".[duckdb]" pytest
       - run: rowhawk demo
-      - run: pytest -q -k "not engines or duckdb"
+      - run: pytest -q -k "(not engines and not spark) or duckdb"
