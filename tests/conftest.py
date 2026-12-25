@@ -82,8 +82,7 @@ class Lab:
         if self.mode == "ELT":
             e = engine("c")
             for s in ("raw", "mart"):
-                if kind == "bigquery":               # the stand-in has no DROP SCHEMA
-                    e.con.delete_dataset(s, delete_contents=True, not_found_ok=True)
+                if kind == "bigquery":               # each test gets a fresh stand-in, see bigquery.yml
                     e.con.create_dataset(s)
                     continue
                 e.run(f"DROP SCHEMA IF EXISTS {s} CASCADE")
@@ -109,9 +108,11 @@ class Lab:
             if self.kind == "bigquery":
                 kinds = {c: k.replace("INT", "INT64") for c, k in kinds.items()}
             name = f"lake.raw.{t}" if self.kind == "iceberg" else f"raw.{t}"
-            run(f"DROP TABLE IF EXISTS {name}")
+            bq = self.kind == "bigquery"
+            if not bq:
+                run(f"DROP TABLE IF EXISTS {name}")
             values = ", ".join("(" + ", ".join("NULL" if v == "" else f"TIMESTAMP '{v}'" if kinds[c] == "TIMESTAMP" else v if "INT" in kinds[c] else f"'{v}'" for c, v in r.items()) + ")" for r in rows)
-            run(f"CREATE TABLE {name} (" + ", ".join(f"{c} {k}" for c, k in kinds.items()) + ")" + (" USING iceberg" if self.kind == "iceberg" else ""))
+            run(f"CREATE {'OR REPLACE ' if bq else ''}TABLE {name} (" + ", ".join(f"{c} {k}" for c, k in kinds.items()) + ")" + (" USING iceberg" if self.kind == "iceberg" else ""))
             run(f"INSERT INTO {name} VALUES {values}")
         if e:
             e.close()
