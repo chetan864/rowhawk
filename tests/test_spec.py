@@ -39,3 +39,26 @@ def test_the_table_is_checked_as_a_whole():
     with pytest.raises(ControlError, match="target"):
         check_set([ROW, {**ROW, "pipeline_id": "other"}])
     assert check_set([ROW, {**ROW, "pipeline_id": "other", "active": "N"}])
+
+
+def test_merge_latest_and_the_tip(tmp_path, capsys):
+    import csv as c
+
+    from rowhawk import cli
+    from rowhawk.spec import read_csv
+    rows = read_csv(cli.SAMPLES / "pipelines.csv")
+    sales = next(r for r in rows if r["pipeline_id"] == "sales")
+    a, b = parse_row(sales), parse_row({**sales, "load_type": "merge_latest"})
+    assert (b.load, b.latest, a.latest) == ("merge", True, False) and a.fingerprint != b.fingerprint
+    with pytest.raises(ControlError, match="newest"):
+        parse_row({**sales, "load_type": "merge_latest", "watermark_column": "", "lookback_minutes": ""})
+    with pytest.raises(ControlError):
+        parse_row({**sales, "select_columns": sales["select_columns"] + "; o.quantity AS rowhawk_at"})
+    assert cli.main(["check", str(cli.SAMPLES / "pipelines.csv")]) == 0
+    out = capsys.readouterr().out
+    assert "customers_clean reads the whole source" in out and "sales_by_city read" not in out
+    with open(tmp_path / "p.csv", "w", newline="") as f:
+        w = c.DictWriter(f, rows[0])
+        w.writeheader()
+        w.writerow(sales)
+    assert cli.main(["check", str(tmp_path / "p.csv")]) == 0 and "Tip" not in capsys.readouterr().out

@@ -105,6 +105,10 @@ def cmd_check(a):
     print(f"All good: {len(pipes)} active pipelines")
     table([{"order": p.order, "pipeline": p.id, "mode": p.mode, "connection": p.connection, "target": p.target, "load": p.load} for p in pipes],
           ["order", "pipeline", "mode", "connection", "target", "load"])
+    whole = [p.id for p in pipes if p.load == "full" and not p.group_by]
+    if whole:
+        print(f"\nTip: {', '.join(whole)} {'reads' if len(whole) == 1 else 'read'} the whole source in every run. That's fine for a small table. "
+              "For a big one, use merge with merge_keys and a watermark_column, so only new and changed rows are read")
 
 
 def cmd_sql(a):
@@ -144,12 +148,12 @@ def cmd_serve(a):
         from .control.connect import Alerts
         alerts = Alerts(env("SLACK_ALERT_URL"), env("SLACK_ALERT_ONLY_FAILURES").lower() == "yes")
     store = Store(a.db)
-    extensions = [e for p in plugins.load() if hasattr(p, "control") for e in [p.control(store, env)] if e]
+    extensions = [e for e in (plugins.ask(p, "control", store, env) for p in plugins.load()) if e]
     srv = make_server(store, env("ADMIN_TOKEN"), env("WORKER_TOKEN"), a.host, a.port, agent=env("AGENT_TOKEN"), agent_may_run=env("AGENT_MAY_RUN").lower() == "yes",
                       slack_secret=env("SLACK_SIGNING_SECRET"), slack_users=[u.strip() for u in env("SLACK_USERS").split(",") if u.strip()], alerts=alerts, extensions=extensions)
     if os.environ.get("ROWHAWK_WEBHOOK_URL"):
         from .control.webhook import start
-        start(srv.store, os.environ["ROWHAWK_WEBHOOK_URL"], os.environ.get("ROWHAWK_WEBHOOK_SECRET"))
+        start(srv.store, os.environ["ROWHAWK_WEBHOOK_URL"], env("WEBHOOK_SECRET"))
         print("Finished runs are sent to ROWHAWK_WEBHOOK_URL")
     print(f"Control plane at http://{a.host}:{srv.server_port} (press Ctrl+C to stop)")
     for page in (p for e in extensions for p in e.pages):
@@ -332,9 +336,10 @@ def main(argv=None):
     add("mcp", cmd_mcp, "Let an AI agent ask questions, with the agent token (Model Context Protocol)")
     add("token", cmd_token, "Make a random token")
     from . import plugins
-    for plug in plugins.load():
-        if hasattr(plug, "commands"):
-            plug.commands(add)
+    first = next((x for x in (sys.argv[1:] if argv is None else argv) if not x.startswith("-")), "")
+    if first not in ("worker", "launcher", "run", "token"):        # a data plane never uses an add-on
+        for plug in plugins.load():
+            plugins.ask(plug, "commands", add)
     for name in ("push", "trigger", "runs", "costs", "budget", "govern", "mcp"):
         sub.choices[name].add_argument("--url", help="the control plane's address (or set ROWHAWK_URL)")
     for name in ("push", "budget", "govern"):

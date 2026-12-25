@@ -12,6 +12,7 @@ from .. import __version__
 from ..govern import FIELDS as CATALOG_FIELDS
 from ..spec import FIELDS, NAME, ControlError, parse_row
 from ..sqlgen import DIALECTS, preview
+from .. import plugins
 from . import connect
 
 LIMIT = 2_000_000
@@ -131,7 +132,7 @@ def openapi(routes=ROUTES, sends=SENDS):
         if "{id}" in p:
             op["parameters"] = [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}]
         if m != "GET":
-            fields, need = sends[f"{m} {p}"]
+            fields, need = sends.get(f"{m} {p}", ({}, []))
             op["requestBody"] = {"required": bool(need), "content": {"application/json": {"schema": {"type": "object", "properties": fields, **({"required": need} if need else {})}}}}
         paths.setdefault(p, {})[m.lower()] = op
     return {"openapi": "3.0.3", "info": {"title": "RowHawk control plane", "version": __version__}, "paths": paths,
@@ -246,5 +247,5 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
     srv.daemon_threads, srv.store = True, store
     for e in extensions:
         if e.start:
-            e.start()
+            plugins.ask(e, "start")
     return srv

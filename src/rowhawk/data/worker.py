@@ -147,6 +147,7 @@ class Worker:
                     log.error("%s: the control plane did not accept the result. The next run reads the same rows again", task["pipeline_id"])
                 return
             except Exception as e:
+                body.pop("sources", None)                    # the result matters most: a report that is refused would load the rows twice
                 if wait is None:
                     log.error("%s: could not report the result: %s", task["pipeline_id"], e)
                 else:

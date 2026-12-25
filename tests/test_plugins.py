@@ -1,3 +1,4 @@
+import pytest
 """Add-ons plug in from outside; the core never names one."""
 import json
 import threading
@@ -39,7 +40,7 @@ def test_a_broken_add_on_stops_nothing(monkeypatch, capsys):
         def load(self):
             raise RuntimeError("no")
     monkeypatch.setattr(plugins, "entry_points", lambda group: [Bad()])
-    assert cli.main(["token"]) == 0 and "'bad' could not start" in capsys.readouterr().err
+    assert cli.main(["check", str(cli.SAMPLES / "pipelines.csv")]) == 0 and "'bad' could not start" in capsys.readouterr().err
 
 
 def test_workers_describe_sources_only_when_asked(lab):
@@ -58,3 +59,112 @@ def test_a_load_that_breaks_still_describes_its_sources(lab):
     lab.store.watchers += [heard.append, lambda r: 1 / 0]          # a watcher that fails changes nothing
     lab.store.want_sources = True
     assert not lab.run(select_columns="o.order_id; o.gone AS gone; o.updated_at") and heard[-1]["status"] == "FAILED" and "order_id" in heard[-1]["sources"]["raw.orders"]
+
+
+def test_add_ons_that_break_later_stop_nothing(monkeypatch, capsys):
+    class Quits:
+        name = "quits"
+
+        def load(self):
+            raise SystemExit(3)
+
+    class Clash:
+        name = "clash"
+
+        def load(self):
+            return self
+
+        def commands(self, add):
+            add("sql", None, "a name that is taken")
+            raise ValueError("no")
+    monkeypatch.setattr(plugins, "entry_points", lambda group: [Quits(), Clash()])
+    assert cli.main(["check", str(cli.SAMPLES / "pipelines.csv")]) == 0
+    err = capsys.readouterr().err
+    assert "'quits' could not start" in err and "Clash" in err
+    assert cli.main(["token"]) == 0 and capsys.readouterr().err == ""           # a data plane never even loads them
+
+
+def test_values_never_travel_as_names_or_types():
+    from rowhawk.data.engine import _type, describe
+    from rowhawk.spec import parse_row, read_csv
+    assert _type("ENUM('asha rao', 'it''s, ok)', 'x')") == "ENUM" or _type("ENUM('asha rao', 'it''s, ok)', 'x')") == "enum"
+    assert "asha" not in _type("STRUCT(a ENUM('asha'), b INTEGER)")
+    p = parse_row(next(r for r in read_csv(cli.SAMPLES / "pipelines.csv") if r["pipeline_id"] == "customers_clean"))
+
+    class Csv:
+        raw_format = "csv"
+        cols = {"1": "int", "asha@example.com": "string"}
+
+        def columns(self, table):
+            return self.cols
+    assert describe(p, Csv()) == {"raw.customers": {}}                          # the file has no header line
+    Csv.cols = {"customer_id": "int", "new_name": "string"}
+    assert describe(p, Csv()) == {"raw.customers": Csv.cols}
+    Csv.cols = {f"c{n}": "x" * 5000 for n in range(1900)}
+    Csv.raw_format = ""
+    assert len(str(describe(p, Csv()))) < 400_000
+    Csv.cols = {f"c{n}": "int" for n in range(2001)}
+    assert describe(p, Csv()) == {"raw.customers": {}}
+
+
+def test_a_refused_description_never_loses_the_result(monkeypatch):
+    from rowhawk.data import worker
+    from rowhawk.data.engine import Result
+    monkeypatch.setattr(worker.time, "sleep", lambda s: None)
+    got = []
+
+    class C:
+        def report(self, task, lease, body):
+            got.append(dict(body))
+            if "sources" in body:
+                raise RuntimeError("400")
+            return True
+    w = worker.Worker.__new__(worker.Worker)
+    w.client = C()
+    w._report({"task_id": "t", "lease": "l", "pipeline_id": "p"}, Result("OK", 5), {"a.b": {"c": "int"}})
+    assert len(got) == 2 and "sources" not in got[1] and got[1]["rows"] == 5
+
+
+def test_one_old_row_does_not_stop_the_others():
+    import json
+
+    from rowhawk.control.store import Store
+    from rowhawk.spec import read_csv
+    s = Store()
+    s.save(read_csv(cli.SAMPLES / "pipelines.csv"), "t")
+    row = next(p["row"] for p in s.pipelines() if p["id"] == "customers_clean")
+    for name, on in (("old_off", "N"), ("old_on", "Y")):                        # as an older version could have saved them
+        s.db.execute("INSERT INTO pipelines VALUES (?,1,?,'t','2026-01-01T00:00:00+00:00')",
+                     (name, json.dumps({**row, "pipeline_id": name, "target": f"mart.{name}", "active": on, "run_order": "9", "select_columns": "c.city AS user"})))
+    run = s.run(s.start())
+    assert {t["pipeline_id"]: t["status"] for t in run["tasks"]} == {"customers_clean": "WAITING", "sales": "WAITING", "sales_by_city": "WAITING", "old_on": "FAILED"}
+    assert "needs a fix" in next(t["message"] for t in run["tasks"] if t["pipeline_id"] == "old_on")
+    assert s.save([{**row, "quality_checks": ""}], "t") == ["customers_clean"] and s.governance()["labels"] == 0
+
+
+def test_steps_inside_steps_are_saved_together():
+    from rowhawk.control.store import Store
+    from rowhawk.spec import read_csv
+    s = Store()
+    s.save(read_csv(cli.SAMPLES / "pipelines.csv"), "t")
+    with pytest.raises(ZeroDivisionError):
+        with s.tx():
+            s.start()
+            1 / 0
+    assert s.runs() == []
+    with s.tx() as db:
+        db.execute("INSERT INTO budgets VALUES ('a', 1, 'warn', 't', 't')")
+        with pytest.raises(Exception):
+            s.start(["nope"])
+        s.start()
+    assert len(s.runs()) == 1 and len(s.query("SELECT 1 FROM budgets")) == 1
+
+
+def test_a_duckdb_memory_limit(tmp_path):
+    from rowhawk.data.warehouse import connect
+    from rowhawk.data.worker import load_config
+    cfg = load_config(f"control_url='http://127.0.0.1:1'\n[allow]\nread=['raw.*']\nwrite=['mart.*']\n[connections.w]\ntype='duckdb'\npath='{(tmp_path / 'w.duckdb').as_posix()}'\nmemory_limit='1GB'\n")
+    s = {k: v for k, v in cfg["connections"]["w"].items() if k in ("path", "memory_limit")}
+    w = connect("duckdb", s)
+    assert w.one("SELECT current_setting('memory_limit')").startswith("95") and w.one("SELECT current_setting('preserve_insertion_order')") is False
+    w.close()

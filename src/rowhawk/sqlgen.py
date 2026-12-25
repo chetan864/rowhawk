@@ -33,7 +33,9 @@ def select_sql(p, dialect, table=lambda t: t, since=None, until=None):
     cols = [f"{x(e)} AS {n}" for e, n in p.columns]
     if p.delete_when:
         cols.append(f"CASE WHEN {x(p.delete_when)} THEN 1 ELSE 0 END AS {DELETED}")
-    lines = ["SELECT " + ",\n       ".join(cols), f"FROM {table(p.sources[first])} AS {first}"]
+    if p.latest:
+        cols.append(f"{p.watermark} AS rowhawk_at")
+    lines = [("SELECT DISTINCT " if p.latest else "SELECT ") + ",\n       ".join(cols), f"FROM {table(p.sources[first])} AS {first}"]
     lines += [f"{j.kind.upper()} JOIN {table(p.sources[j.alias])} AS {j.alias} ON {x(j.on)}" for j in p.joins]
     where = [f"({x(p.where)})"] if p.where else []
     since = start_point(p, since)
@@ -46,6 +48,12 @@ def select_sql(p, dialect, table=lambda t: t, since=None, until=None):
         lines.append("WHERE " + " AND ".join(where))
     if p.group_by:
         lines.append("GROUP BY " + ", ".join(x(g) for g in p.group_by))
+    if p.latest:
+        # RANK, not ROW_NUMBER: two different rows with the same time both stay, and then merge_keys_unique stops the load.
+        names = ", ".join([*p.names, *([DELETED] if p.delete_when else [])])
+        return (f"SELECT {names}\nFROM (SELECT rowhawk_all.*, RANK() OVER (PARTITION BY {', '.join(p.keys)} "
+                "ORDER BY CASE WHEN rowhawk_at IS NULL THEN 1 ELSE 0 END, rowhawk_at DESC) AS rowhawk_rank\nFROM (\n"
+                + "\n".join(lines) + "\n) AS rowhawk_all) AS rowhawk_new\nWHERE rowhawk_rank = 1")
     return "\n".join(lines)
 
 

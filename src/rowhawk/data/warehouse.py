@@ -29,8 +29,9 @@ class Warehouse:
     def columns(self, table):
         """Names and types only, so nothing here is data."""
         schema, name = table.lower().split(".")             # both were checked when the row was read
-        got = self.run(f"SELECT LOWER(column_name), data_type FROM information_schema.columns WHERE LOWER(table_schema) = '{schema}' AND LOWER(table_name) = '{name}'").fetchall()
-        return {c: str(t).lower() for c, t in got}
+        got = self.run(f"SELECT column_name, data_type FROM information_schema.columns WHERE LOWER(table_schema) = '{schema}' AND LOWER(table_name) = '{name}'").fetchall()
+        low = [c.lower() for c, _ in got]                   # Postgres can have both Name and name in one table
+        return {c if low.count(c.lower()) > 1 else c.lower(): str(t).lower() for c, t in got}
 
     def load(self, p):
         for sql in sqlgen.create_sql(p, self.dialect):
@@ -105,7 +106,12 @@ def connect(kind, s):
     """s holds the settings, with every env: value already read from the environment."""
     s = dict(s)
     if kind == "duckdb":
-        return Warehouse(_Duck(_need("duckdb", "duckdb").connect(s["path"])), "duckdb")
+        con = _need("duckdb", "duckdb").connect(s["path"])
+        # Keeping rows in the order they came in needs memory that a big load doesn't have. Tables have no order anyway.
+        con.execute("SET preserve_insertion_order = false")
+        if s.get("memory_limit"):
+            con.execute(f"SET memory_limit = '{str(s['memory_limit']).replace(chr(39), '')}'")
+        return Warehouse(_Duck(con), "duckdb")
     if kind == "postgres":
         return Warehouse(_need("psycopg", "postgres").connect(autocommit=True, **s), "postgres")
     if kind == "redshift":

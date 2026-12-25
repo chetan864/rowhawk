@@ -11,7 +11,7 @@ rowhawk demo
 
 Website and guide: https://chetan864.github.io/rowhawk/
 
-Video (under a minute): https://youtu.be/Pbz_PQ45RFQ
+Video (1 minute): https://youtu.be/QqxekiU8xTg
 
 ## How to use it: Kiran's first pipeline
 
@@ -35,7 +35,7 @@ Kiran's team copies a Glue job every time someone needs a new table. Today he ad
 ```
 
 - The control plane never connects to the data plane, and never sees rows or passwords. The data plane calls out; no door is opened into your network.
-- The data plane sends back a status, a row count, the time taken, an estimated cost, the newest timestamp and a short message. The full database error stays in its own log, because errors often quote data.
+- The data plane sends back a status, a row count, the time taken, an estimated cost, the newest timestamp and a short message. If an add-on such as RowHawk Pro asks for it, the names and types of the source columns too, but never a value. The full database error stays in its own log, because errors often quote data.
 - The data plane has the last word. It checks each row again, and its settings say which tables it may read and write.
 - If the control plane can't be reached just before a load, nothing is loaded.
 
@@ -64,7 +64,7 @@ rowhawk trigger --wait
 | filter_condition | optional | `o.quantity > 0` |
 | select_columns | expressions, split by `;` | `o.order_id; o.quantity * p.price AS amount` |
 | target | schema.table | `mart.sales` |
-| load_type | `full`, `append` or `merge` | `merge` |
+| load_type | `full`, `append`, `merge` or `merge_latest` | `merge` |
 | merge_keys | output columns that identify a row | `order_id` |
 | watermark_column | a date or time, to read only new rows | `o.updated_at` |
 | lookback_minutes | read this much again, for late rows | `1440` |
@@ -72,6 +72,21 @@ rowhawk trigger --wait
 | quality_checks | `not_null:col; unique:col; min_rows:n` | `unique:order_id` |
 | run_order | lower numbers run first | `1` |
 | active | `Y` or `N` | `Y` |
+
+### Full or incremental?
+
+RowHawk does both. You choose for each pipeline, in `load_type`.
+
+| load_type | What it reads | Use it for |
+|---|---|---|
+| `merge` | New and changed rows. Updates old ones, adds new ones | Most tables: orders, customers, payments. **Start with this one** |
+| `merge_latest` | Like `merge`, but it first removes duplicates | Sources that send every change as a new row: CDC feeds, Kafka dumps, daily files |
+| `append` | Only new rows | Logs, clicks and events that never change |
+| `full` | Everything, and replaces the target | Small lists, and totals such as sales by city |
+
+**Duplicates.** With `merge`, a key that appears twice in the new rows stops the load, and the target stays as it was, because it usually means that something is wrong. `merge_latest` keeps the newest row of each key by `watermark_column`, and exact copies become one row. Two different rows with the same key and the same time still stop the load, because either could be the right one. `append` doesn't look for duplicates in the source.
+
+For `merge`, fill in `merge_keys` and `watermark_column`. If rows can arrive late, add `lookback_minutes`. To repair old data, run once with `--reload`; that works for every type except `append`, which would add the rows twice. A row that is deleted in the source is not noticed: mark it there and use `delete_condition`, or use `full`. `rowhawk check` tells you which pipelines read everything.
 
 Functions you can use: SUM, COUNT, AVG, MIN, MAX, COALESCE, UPPER, LOWER, TRIM, ROUND, ABS, CAST, CASE, CONCAT and MASK. Text goes in single quotes. Rows hold pieces of SQL, so anything that is not on this list, such as a second statement, a subquery, a window function or a comment, is refused.
 

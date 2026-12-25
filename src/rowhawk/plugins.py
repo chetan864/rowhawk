@@ -24,6 +24,18 @@ def load():
     for ep in sorted(entry_points(group="rowhawk.plugins"), key=lambda e: e.name):
         try:
             found.append(ep.load())
-        except Exception as e:                      # a broken add-on must never stop the pipelines
-            print(f"The add-on '{ep.name}' could not start: {type(e).__name__}: {e}", file=sys.stderr)
+        except (Exception, SystemExit) as e:        # a broken add-on must never stop the pipelines
+            _say(ep.name, e)
     return found
+
+
+def _say(name, e):
+    print(f"The add-on '{name}' could not start: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def ask(plug, hook, *args):
+    """Call one hook of an add-on. If it breaks, say so and go on without it."""
+    try:
+        return getattr(plug, hook)(*args) if hasattr(plug, hook) else None
+    except (Exception, SystemExit) as e:
+        _say(getattr(plug, "__name__", type(plug).__name__), e)

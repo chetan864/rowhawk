@@ -1,5 +1,7 @@
 """Run one pipeline with an engine. An engine has: newest, stage, check, load and close."""
 import datetime as dt
+import json
+import re
 from dataclasses import dataclass
 
 from ..spec import MOMENT
@@ -42,14 +44,36 @@ def start_of_next_run(p, newest, since, now=lambda: dt.datetime.now(dt.timezone.
     return max(safe, since or ""), "A row in the source is dated in the future. Please check it"
 
 
-def describe(p, engine, most=500):
-    """The column names and types of each source, for spotting a source that changed. A problem here never stops a load."""
+def _type(text):
+    """An ENUM's type lists its values, and those are data. Only the word enum is kept."""
+    return re.sub(r"enum\s*\([?,\s]*\)", "enum", re.sub(r"'(?:[^']|'')*'", "?", str(text)), flags=re.I)[:100]
+
+
+def _used(p, alias):
+    texts = [e for e, _ in p.columns] + [j.on for j in p.joins] + [p.where, p.watermark, p.delete_when]
+    return {c.lower() for t in texts for c in re.findall(rf"\b{re.escape(alias)}\.(\w+)", t, re.I)}
+
+
+def describe(p, engine, most=2000, room=400_000):
+    """The column names and types of each source, for spotting a source that changed. A problem here never stops a load.
+
+    A source that can't be described safely is sent empty: too many columns, or a CSV file without a header line, whose
+    first row of data would look like column names.
+    """
     out = {}
-    for t in sorted(set(p.sources.values())):
+    for alias, t in sorted(p.sources.items(), key=lambda x: x[1]):
         try:
-            out[t] = dict(sorted(engine.columns(t).items())[:most])
+            cols = {str(c)[:200]: _type(k) for c, k in sorted(engine.columns(t).items())}
+            if getattr(engine, "raw_format", "") == "csv" and not _used(p, alias) & {c.lower() for c in cols}:
+                cols = {}
+            size = len(json.dumps(cols))
+            if len(cols) > most or size > room:
+                cols = {}
+            else:
+                room -= size
+            out[t] = cols or out.get(t, {})
         except Exception:
-            out[t] = {}
+            out.setdefault(t, {})
     return out
 
 

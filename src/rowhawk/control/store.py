@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 
 from .. import govern
-from ..spec import FIELDS, MOMENT, ControlError, check_set, parse_all, parse_row
+from ..spec import FIELDS, MOMENT, ControlError, check_set, is_active, parse_all, parse_row
 
 LEASE_SECONDS = 120
 log = logging.getLogger("rowhawk.control")
@@ -42,6 +42,18 @@ class Store:
     @contextmanager
     def _tx(self):
         with self.lock:
+            if self.db.in_transaction:                       # inside another one: both are saved together, or neither is
+                before = len(self._ended)
+                self.db.execute("SAVEPOINT inner_step")
+                try:
+                    yield self.db
+                except BaseException:
+                    self.db.execute("ROLLBACK TO inner_step")
+                    del self._ended[before:]
+                    raise
+                finally:
+                    self.db.execute("RELEASE inner_step")
+                return
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 yield self.db
@@ -70,6 +82,19 @@ class Store:
     def history(self, pid):
         return [{**r, "row": json.loads(r["row"])} for r in self._all("SELECT * FROM pipelines WHERE id = ? ORDER BY version DESC", pid)]
 
+    @staticmethod
+    def _sound(table):
+        """The stored rows that this version accepts, and what is wrong with the others. An older version may have saved a row
+        that is refused today, and that row must not stop the other pipelines."""
+        good, bad = {}, {}
+        for i, row in table.items():
+            try:
+                parse_row(row)
+                good[i] = row
+            except ControlError as e:
+                bad[i] = str(e)
+        return good, bad
+
     def save(self, rows, who):
         """Add or change rows. The whole table is checked first; if one row is wrong, nothing is saved."""
         rows = [{k: str(r.get(k) if r.get(k) is not None else "").strip() for k in FIELDS} if isinstance(r, dict) and not set(r) - set(FIELDS) else r for r in rows]
@@ -77,7 +102,7 @@ class Store:
             parse_row(r)
         with self._tx() as db:
             table = {p["id"]: p for p in self.pipelines()}
-            merged = {i: p["row"] for i, p in table.items()}
+            merged, _ = self._sound({i: p["row"] for i, p in table.items()})
             if len({r["pipeline_id"] for r in rows}) != len(rows):
                 raise ControlError("the same pipeline_id is sent twice")
             merged.update({r["pipeline_id"]: r for r in rows})
@@ -112,10 +137,10 @@ class Store:
         return self.governance()
 
     def _active(self):
-        return check_set([p["row"] for p in self.pipelines()])
+        return check_set(list(self._sound({p["id"]: p["row"] for p in self.pipelines()})[0].values()))
 
     def _every(self):
-        return parse_all(p["row"] for p in self.pipelines())
+        return parse_all(self._sound({p["id"]: p["row"] for p in self.pipelines()})[0].values())
 
     def governance(self):
         with self.lock:
@@ -162,23 +187,32 @@ class Store:
         """Queue the active pipelines, or only the named ones. reload reads everything again from the start."""
         with self._tx() as db:
             table = {p["id"]: p for p in self.pipelines()}
-            every = pipes = check_set([p["row"] for p in table.values()])
+            rows, bad = self._sound({i: p["row"] for i, p in table.items()})
+            every = pipes = check_set(list(rows.values()))
+            bad = {i: m for i, m in bad.items() if is_active(table[i]["row"]) and (not only or i in only)}
             if only:
-                missing = sorted(set(only) - {p.id for p in pipes})
+                missing = sorted(set(only) - {p.id for p in pipes} - set(bad))
                 if missing:
                     raise ControlError(f"no active pipeline with this name: {', '.join(missing)}")
                 pipes = [p for p in pipes if p.id in set(only)]
-            if not pipes:
+            if not pipes and not bad:
                 raise ControlError("there is no active pipeline to run")
             if reload and any(p.load == "append" for p in pipes):
                 raise ControlError("an append pipeline can't be reloaded, because its rows would be added twice: " + ", ".join(p.id for p in pipes if p.load == "append"))
-            run_id, stop = secrets.token_hex(6), govern.blocked(every, self._catalog(), parse_all(p["row"] for p in table.values()))
+            run_id, stop = secrets.token_hex(6), govern.blocked(every, self._catalog(), parse_all(rows.values()))
+            for i in bad:
+                r, order = table[i]["row"], str(table[i]["row"].get("run_order") or "1")
+                db.execute("INSERT INTO tasks (task_id, run_id, pipeline_id, version, connection, target, ord, fresh, fingerprint, status, created_at) "
+                           "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (secrets.token_hex(8), run_id, i, table[i]["version"], r["connection"], r["target"].lower(),
+                                                              int(order) if order.isdigit() else 1, int(reload), "", "WAITING", now()))
             for p in pipes:
                 db.execute("INSERT INTO tasks (task_id, run_id, pipeline_id, version, connection, target, ord, fresh, fingerprint, status, created_at) "
                            "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (secrets.token_hex(8), run_id, p.id, table[p.id]["version"], p.connection, p.target.lower(),
                                                               p.order, int(reload), p.fingerprint, "WAITING", now()))
             for t in db.execute("SELECT * FROM tasks WHERE run_id = ? ORDER BY ord", (run_id,)).fetchall():
-                if t["pipeline_id"] in stop and db.execute("SELECT status FROM tasks WHERE task_id = ?", (t["task_id"],)).fetchone()[0] == "WAITING":
+                if t["pipeline_id"] in bad:
+                    self._finish(db, t, "FAILED", 0, "", ("This row needs a fix. " + bad[t["pipeline_id"]])[:300])
+                elif t["pipeline_id"] in stop and db.execute("SELECT status FROM tasks WHERE task_id = ?", (t["task_id"],)).fetchone()[0] == "WAITING":
                     self._finish(db, t, "FAILED", 0, "", ("Governance: " + stop[t["pipeline_id"]])[:300])
             return run_id
 
@@ -260,7 +294,7 @@ class Store:
         if mark and not MOMENT.match(mark):
             raise ControlError("the watermark must be a date or a time")
         sources = body.get("sources") or {}
-        if not isinstance(sources, dict) or len(sources) > 50 or not all(isinstance(t, dict) and len(t) <= 500 and all(isinstance(v, str) for v in t.values()) for t in sources.values()):
+        if not isinstance(sources, dict) or len(sources) > 1000 or not all(isinstance(t, dict) and len(t) <= 5000 and all(isinstance(v, str) for v in t.values()) for t in sources.values()):
             raise ControlError("sources must be {table: {column: type}}")
         sources = {t[:200]: {c[:200]: v[:100] for c, v in cols.items()} for t, cols in sources.items()}
         with self._tx() as db:

@@ -3,7 +3,9 @@
 A row holds pieces of SQL, so it is treated as untrusted. Each piece is parsed, and only plain expressions on the row's
 own sources are allowed. The control plane checks a row when it is saved, and the data plane checks it again before it runs.
 """
+import collections
 import csv
+import functools
 import hashlib
 import io
 import json
@@ -65,6 +67,7 @@ class Pipeline:
     delete_when: str
     checks: tuple
     order: int
+    latest: bool = False    # merge_latest: of the rows with the same keys, only the newest counts
 
     @property
     def names(self):
@@ -86,7 +89,7 @@ class Pipeline:
         """
         parts = [self.connection, self.target, self.load, self.watermark]
         if self.load == "merge":
-            parts += [self.sources, [(j.kind, j.alias, j.on) for j in self.joins], self.where, self.columns, self.keys, self.delete_when]
+            parts += [self.sources, [(j.kind, j.alias, j.on) for j in self.joins], self.where, self.columns, self.keys, self.delete_when] + (["latest"] if self.latest else [])
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]
 
 
@@ -175,7 +178,12 @@ def parse_row(raw):
     unknown = sorted(str(k) for k in raw if k not in FIELDS)
     if unknown:
         raise ControlError(f"these columns are not known: {', '.join(unknown)[:200]}")
-    row = {k: str(raw.get(k) if raw.get(k) is not None else "").strip() for k in FIELDS}
+    return _parsed(tuple(str(raw.get(k) if raw.get(k) is not None else "").strip() for k in FIELDS))
+
+
+@functools.lru_cache(maxsize=8192)                   # the control plane reads its whole table each time a run starts
+def _parsed(values):
+    row = dict(zip(FIELDS, values))
     if any(len(v) > 20000 for v in row.values()):
         raise ControlError("one column is too long (the limit is 20,000 characters)")
     pid = row["pipeline_id"]
@@ -223,7 +231,7 @@ def parse_row(raw):
         name = tree.alias_or_name
         if name and NAME.match(name) and name.lower() in RESERVED:
             raise ControlError(f"{at('select_columns')}: '{name}' is an SQL word, so some databases refuse it as a column name. Use another name with AS: {item}")
-        if not NAME.match(name or "") or name.lower() == DELETED:
+        if not NAME.match(name or "") or name.lower() in (DELETED, "rowhawk_at", "rowhawk_rank"):
             raise ControlError(f"{at('select_columns')}: give this a simple name with AS: {item}")
         aggregates = aggregates or bool(tree.find(exp.AggFunc))
         columns.append(((tree.this if isinstance(tree, exp.Alias) else tree).sql(), name))
@@ -235,8 +243,10 @@ def parse_row(raw):
     if not TABLE.match(target) or target.lower() in {t.lower() for t in sources.values()}:
         raise ControlError(f"{at('target')}: write schema.table, and not one of the sources")
     load = row["load_type"].lower()
+    latest = load == "merge_latest"
+    load = "merge" if latest else load
     if load not in ("full", "append", "merge"):
-        raise ControlError(f"{at('load_type')}: use full, append or merge")
+        raise ControlError(f"{at('load_type')}: use full, append, merge or merge_latest")
     keys = tuple(_split(row["merge_keys"]))
     if (load == "merge") != bool(keys) or not set(keys) <= set(names):
         raise ControlError(f"{at('merge_keys')}: a merge needs keys that are in select_columns; other loads leave this empty")
@@ -254,6 +264,8 @@ def parse_row(raw):
         mark = tree.sql()
     if load == "append" and not mark:
         raise ControlError(f"{at('watermark_column')}: an append needs it, or a second run would add the same rows again")
+    if latest and not mark:
+        raise ControlError(f"{at('watermark_column')}: merge_latest needs it, to know which row is the newest")
     lookback = _whole(row, "lookback_minutes", at, 0)
     if lookback and not (load == "merge" and mark):
         raise ControlError(f"{at('lookback_minutes')}: only a merge with a watermark can read earlier rows again safely")
@@ -269,7 +281,7 @@ def parse_row(raw):
     if row["active"].upper() not in ("Y", "N"):
         raise ControlError(f"{at('active')}: use Y or N")
     return Pipeline(pid, mode, row["connection"], sources, tuple(joins), where, tuple(columns), target, load, keys, mark,
-                    lookback, gone, tuple(checks), _whole(row, "run_order", at, 1))
+                    lookback, gone, tuple(checks), _whole(row, "run_order", at, 1), latest)
 
 
 def is_active(row):
@@ -288,7 +300,7 @@ def check_set(rows):
     pipes = [p for p, on in parsed if on]
     targets = [(p.connection, p.target.lower()) for p in pipes]
     for what, values in (("pipeline_id", ids), ("target", targets)):
-        twice = sorted({str(v if isinstance(v, str) else v[1]) for v in values if values.count(v) > 1})
+        twice = sorted({str(v if isinstance(v, str) else v[1]) for v, n in collections.Counter(values).items() if n > 1})
         if twice:
             raise ControlError(f"{what} is used by more than one row: {', '.join(twice)}")
     made_at = {(p.connection, p.target.lower()): p for p in pipes}

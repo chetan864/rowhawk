@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0
+New: `load_type` can be `merge_latest`. It keeps the newest row of each key, for sources that send every change as a new row. `rowhawk check` names the pipelines that read their whole source in every run.
+
+Fixes found by our AI test agent, and by a test with 100 million rows.
+- Big loads into DuckDB need less memory. `memory_limit` in the connection's settings sets a limit, such as "4GB".
+- The report of source columns can't stop a result from being saved any more. With very wide or unusual sources, an append could load rows twice.
+- The values of an ENUM, and the first row of a CSV file without a header, are never sent as column names or types.
+- One old row that this version refuses no longer stops the other pipelines. It fails by itself, with the reason.
+- A broken add-on can't stop a command, the control plane or a data plane.
+- The control plane is faster with many pipelines.
+
 ## 0.5.0
 - Add-ons can add calls, pages and commands (`rowhawk.plugins`). RowHawk works the same without any.
 - If an add-on asks for it, the data plane also reports the column names and types of the sources. Never rows.

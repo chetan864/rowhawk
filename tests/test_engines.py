@@ -79,3 +79,20 @@ def test_masks_look_the_same_everywhere(lab):
     rows = lab.rows("SELECT order_id, customer, amount FROM {} ORDER BY 1")
     assert rows[:2] == [(101, "****4444", "****"), (102, "****", "****")]
     assert rows[2][1:] in ((None, None), ("****", "****"))        # an empty text is not a NULL in every engine
+
+
+def test_merge_latest_keeps_the_newest_row_of_each_key(lab):
+    """A source that sends every change as a new row, sometimes twice."""
+    lab.add("101,1,10,5,PAID,2026-12-22 09:00:00", "101,1,10,2,PAID,2026-12-21 23:00:00",           # an update, and an older one after it
+            "102,2,11,2,CANCELLED,2026-12-22 08:00:00",                                             # cancelled later
+            "110,3,10,1,PAID,2026-12-22 10:00:00", "110,3,10,1,PAID,2026-12-22 10:00:00", "110,3,10,9,PAID,2026-12-20 10:00:00")
+    assert not lab.run() and "merge_keys_unique" in lab.task["message"]                              # a plain merge stops
+    kind = {"load_type": "merge_latest"}
+    want = [(101, "ASHA", 6000), (104, "ASHA", 2400), (110, "MEERA", 1200)]
+    assert lab.run(**kind), lab.task
+    assert lab.rows() == want
+    assert lab.run(**kind) and lab.rows() == want
+    lab.add("104,1,11,1,PAID,2026-12-23 09:00:00", "104,1,11,2,PAID,2026-12-23 09:30:00")
+    assert lab.run(**kind) and lab.rows()[1] == (104, "ASHA", 1600)
+    lab.add("111,1,10,1,PAID,2026-12-24 09:00:00", "111,1,10,7,PAID,2026-12-24 09:00:00")            # which one is right?
+    assert not lab.run(**kind) and "merge_keys_unique" in lab.task["message"] and len(lab.rows()) == 3
