@@ -11,6 +11,8 @@ rowhawk demo
 
 Website and guide: https://chetan864.github.io/rowhawk/
 
+Video (under a minute): https://youtu.be/Pbz_PQ45RFQ
+
 ## How to use it: Kiran's first pipeline
 
 Kiran's team copies a Glue job every time someone needs a new table. Today he adds a row instead.
