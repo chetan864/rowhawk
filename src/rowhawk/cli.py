@@ -131,7 +131,13 @@ def cmd_run(a):
 def cmd_serve(a):
     from .control.server import make_server
     from .control.store import Store
-    srv = make_server(Store(a.db), os.environ.get("ROWHAWK_ADMIN_TOKEN"), os.environ.get("ROWHAWK_WORKER_TOKEN"), a.host, a.port)
+    env = lambda k: os.environ.get("ROWHAWK_" + k, "").strip()
+    alerts = None
+    if env("SLACK_ALERT_URL"):
+        from .control.connect import Alerts
+        alerts = Alerts(env("SLACK_ALERT_URL"), env("SLACK_ALERT_ONLY_FAILURES").lower() == "yes")
+    srv = make_server(Store(a.db), env("ADMIN_TOKEN"), env("WORKER_TOKEN"), a.host, a.port, agent=env("AGENT_TOKEN"), agent_may_run=env("AGENT_MAY_RUN").lower() == "yes",
+                      slack_secret=env("SLACK_SIGNING_SECRET"), slack_users=[u.strip() for u in env("SLACK_USERS").split(",") if u.strip()], alerts=alerts)
     if os.environ.get("ROWHAWK_WEBHOOK_URL"):
         from .control.webhook import start
         start(srv.store, os.environ["ROWHAWK_WEBHOOK_URL"], os.environ.get("ROWHAWK_WEBHOOK_SECRET"))
@@ -248,6 +254,11 @@ def cmd_govern(a):
     return show_issues(issues)
 
 
+def cmd_mcp(a):
+    from .mcp import serve
+    serve(Client.from_env(a.url))
+
+
 def cmd_token(a):
     print(secrets.token_urlsafe(32))
 
@@ -305,8 +316,9 @@ def main(argv=None):
     s.add_argument("--out", "-o")
     s.add_argument("--connection", help="for import")
     s.add_argument("--schema", default="", help="for import: the schema of tables that have none in their name")
+    add("mcp", cmd_mcp, "Let an AI agent ask questions, with the agent token (Model Context Protocol)")
     add("token", cmd_token, "Make a random token")
-    for name in ("push", "trigger", "runs", "costs", "budget", "govern"):
+    for name in ("push", "trigger", "runs", "costs", "budget", "govern", "mcp"):
         sub.choices[name].add_argument("--url", help="the control plane's address (or set ROWHAWK_URL)")
     for name in ("push", "budget", "govern"):
         sub.choices[name].add_argument("--by", default=os.environ.get("USER") or os.environ.get("USERNAME") or "cli", help="your name, for the change history")

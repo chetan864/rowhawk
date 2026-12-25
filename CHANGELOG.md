@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.4.0
+Slack: commands to see and start pipelines, and a message when a run ends. AI agents: `rowhawk mcp` lets an assistant look at pipelines, runs and costs with its own limited token. It can start a run only if the owner allows it.
+
 ## 0.3.0
 Data governance: owners and sensitivity labels, column lineage, a stop for sensitive data that goes to a less protected table, MASK() in select_columns, an audit report, and labels from PrivacyHawk's scan.
 

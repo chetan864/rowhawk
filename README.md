@@ -143,6 +143,29 @@ It starts one job for each run and connection. It starts nothing for work that w
 
 **RowHawk tells your systems.** Set `ROWHAWK_WEBHOOK_URL` and `ROWHAWK_WEBHOOK_SECRET` before `rowhawk serve`. Each finished run is sent as a signed message with names, counts and results, never rows. Check the signature, and ignore a `run_id` you have already seen, because a message can arrive twice.
 
+## Slack
+
+Type `/rowhawk run sales` in Slack, and get a message when a run ends.
+
+1. Make a Slack app. Add a slash command named `/rowhawk` with the address `https://YOUR-CONTROL-PLANE/v1/slack`, and turn on incoming webhooks.
+2. Before `rowhawk serve`, set `ROWHAWK_SLACK_SIGNING_SECRET`, `ROWHAWK_SLACK_USERS` (the member IDs that may use it, such as `U012AB3CD,U045EF6GH`) and `ROWHAWK_SLACK_ALERT_URL` (the incoming webhook). For failures only, add `ROWHAWK_SLACK_ALERT_ONLY_FAILURES=yes`.
+
+Commands: `list`, `run NAME`, `runs`, `status RUN_ID`, `costs`. Every request must be signed by Slack. Slack can't change the control table, the catalog or a budget.
+
+## AI agents
+
+`rowhawk mcp` lets an AI assistant answer questions such as "which pipelines failed last night?" over the Model Context Protocol. It uses a third token, `ROWHAWK_AGENT_TOKEN`, with few rights:
+
+- It can look at pipeline names, runs and costs. It can't see SQL, the catalog, or change anything.
+- It can start named pipelines only if you set `ROWHAWK_AGENT_MAY_RUN=yes`, and at most 20 runs an hour, shared with Slack.
+- **Protection from prompt injection:** the agent only gets names, numbers and fixed sentences. Text that a person typed, or that came from a database error, never reaches the AI model.
+
+```
+{"mcpServers": {"rowhawk": {"command": "rowhawk", "args": ["mcp"], "env": {"ROWHAWK_URL": "https://YOUR-CONTROL-PLANE", "ROWHAWK_TOKEN": "THE AGENT TOKEN"}}}}
+```
+
+RowHawk itself doesn't call any AI model. What the assistant reads goes to the assistant's own provider.
+
 ## Keep the cost down
 
 Cloud services cost money. Before the first run, look up your provider's price for the service you use, put it in `worker.toml` as `price_per_hour`, and set a budget alert with the provider.
@@ -166,7 +189,7 @@ dbt is great for SQL inside the warehouse. RowHawk also covers Spark jobs outsid
 - Rows with an empty watermark are not read. An append can miss a late row with the same timestamp as the last run, and can repeat rows if the machine stops between the load and the report. Prefer merge.
 - If a target already exists and you add a column to `select_columns`, add the column to the target first.
 - The control plane is one process with one SQLite file. Back that file up.
-- RowHawk sends nothing to an AI model.
+- RowHawk sends nothing to an AI model, unless you connect an assistant with `rowhawk mcp`.
 
 ## For your scheduler and your cloud
 

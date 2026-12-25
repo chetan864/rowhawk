@@ -24,6 +24,7 @@ class Store:
     def __init__(self, path=":memory:", lease_seconds=LEASE_SECONDS, clock=time.time):
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
+        self.agent_may_run, self.agent_limit, self.alerts, self._ended = False, None, None, []
         self.lock, self.lease_seconds, self.clock = threading.RLock(), lease_seconds, clock
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS pipelines (id TEXT, version INT, row TEXT, changed_by TEXT, changed_at TEXT, PRIMARY KEY (id, version));
@@ -45,7 +46,13 @@ class Store:
                 self.db.execute("COMMIT")
             except BaseException:
                 self.db.execute("ROLLBACK")
+                self._ended.clear()
                 raise
+            ended, self._ended[:] = list(dict.fromkeys(self._ended)), []
+        for run_id in ended:                                 # after the commit, so an alert never tells of something undone
+            run = self._look(run_id)
+            if self.alerts and run["status"] != "RUNNING":
+                self.alerts.run_ended(run)
 
     def _all(self, sql, *args):
         with self.lock:
@@ -178,6 +185,7 @@ class Store:
         if status == "FAILED":
             db.execute("UPDATE tasks SET status = 'SKIPPED', message = 'An earlier step failed', ended_at = ? "
                        "WHERE run_id = ? AND status = 'WAITING' AND ord > ?", (now(), t["run_id"], t["ord"]))
+        self._ended.append(t["run_id"])
 
     def _ready(self, db, connections):
         """The waiting tasks of these connections that could start now. Stops the ones that are over budget."""
@@ -258,6 +266,9 @@ class Store:
     def run(self, run_id):
         with self._tx() as db:
             self._expire(db)
+        return self._look(run_id)
+
+    def _look(self, run_id):
         tasks = self._all("SELECT pipeline_id, version, connection, ord AS run_order, status, worker, since, rows, seconds, cost, watermark, message, started_at, ended_at "
                           "FROM tasks WHERE run_id = ? ORDER BY ord, pipeline_id", run_id)
         if not tasks:

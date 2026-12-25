@@ -1,4 +1,5 @@
-"""The control plane's API. Two tokens: 'admin' for people and schedulers, 'worker' for data planes.
+"""The control plane's API. Tokens: 'admin' for people and schedulers, 'worker' for data planes, and an optional 'agent'
+for AI agents, which can only look, and start named pipelines if the owner allows it.
 
 It listens on this computer only unless told otherwise. Put it behind HTTPS (a load balancer or a proxy) before others use it.
 """
@@ -11,6 +12,7 @@ from .. import __version__
 from ..govern import FIELDS as CATALOG_FIELDS
 from ..spec import FIELDS, NAME, ControlError, parse_row
 from ..sqlgen import DIALECTS, preview
+from . import connect
 
 LIMIT = 2_000_000
 
@@ -65,6 +67,12 @@ def _held(ok):
     return {"ok": True}
 
 
+def _agent_run(s, a, b):
+    if not s.agent_may_run:
+        raise Refused(403, "Agents may only look here. The owner can allow runs with ROWHAWK_AGENT_MAY_RUN=yes")
+    return {"run_id": connect.agent_start(s, b.get("pipelines"), s.agent_limit)}
+
+
 # method, path, role, what it does, handler(store, path arguments, body)
 ROUTES = [
     ("GET", "/v1/pipelines", "admin", "List the control table", lambda s, a, b: {"pipelines": s.pipelines()}),
@@ -81,6 +89,11 @@ ROUTES = [
     ("PUT", "/v1/catalog", "admin", "Replace the catalog: {rows, changed_by}. Old versions are kept", _catalog),
     ("GET", "/v1/governance", "admin", "What needs attention, and where every column comes from", lambda s, a, b: s.governance()),
     ("GET", "/v1/governance/report", "admin", "The same as one HTML page for an auditor: {html}", lambda s, a, b: {"html": s.governance_report()}),
+    ("GET", "/v1/agent/pipelines", "agent", "Names and targets of the pipelines", lambda s, a, b: {"pipelines": connect.agent_pipelines(s)}),
+    ("GET", "/v1/agent/runs", "agent", "The last 20 runs", lambda s, a, b: {"runs": s.runs(20)}),
+    ("GET", "/v1/agent/runs/{id}", "agent", "One run, with the kind of failure", lambda s, a, b: connect.brief_run(_found(s.run(a[0]), "run"))),
+    ("GET", "/v1/agent/costs", "agent", "This month's estimated cost, and the budgets", lambda s, a, b: {"costs": s.costs()}),
+    ("POST", "/v1/agent/runs", "agent", "Start named pipelines, if the owner allows it: {pipelines}", _agent_run),
     ("POST", "/v1/worker/claim", "worker", "A data plane asks for work: {worker, connections}",
      lambda s, a, b: s.claim(str(b.get("worker") or "worker")[:100], _names(b.get("connections"), "connections"))),
     ("POST", "/v1/worker/waiting", "worker", "What could start now, without taking it: {connections}",
@@ -96,6 +109,7 @@ _row = {"type": "object", "properties": {f: _text for f in FIELDS}, "required": 
 SENDS = {        # what each call needs, so that customers can generate a client in their own language
     "PUT /v1/pipelines": ({"rows": {"type": "array", "items": _row}, "changed_by": _text}, ["rows"]),
     "POST /v1/preview": ({"row": _row, "dialect": {"type": "string", "enum": list(DIALECTS)}}, ["row"]),
+    "POST /v1/agent/runs": ({"pipelines": _list}, ["pipelines"]),
     "POST /v1/runs": ({"pipelines": _list, "reload": {"type": "boolean"}}, []),
     "PUT /v1/catalog": ({"rows": {"type": "array", "items": {"type": "object", "properties": {f: _text for f in CATALOG_FIELDS}, "required": ["connection", "table"]}}, "changed_by": _text}, ["rows"]),
     "PUT /v1/budgets": ({"connection": _text, "monthly": {"type": "number"}, "action": {"type": "string", "enum": ["warn", "block"]}, "changed_by": _text}, ["connection", "monthly"]),
@@ -118,13 +132,21 @@ def openapi():
             op["requestBody"] = {"required": bool(need), "content": {"application/json": {"schema": {"type": "object", "properties": fields, **({"required": need} if need else {})}}}}
         paths.setdefault(p, {})[m.lower()] = op
     return {"openapi": "3.0.3", "info": {"title": "RowHawk control plane", "version": __version__}, "paths": paths,
-            "components": {"securitySchemes": {r: {"type": "http", "scheme": "bearer"} for r in ("admin", "worker")}}}
+            "components": {"securitySchemes": {r: {"type": "http", "scheme": "bearer"} for r in ("admin", "worker", "agent")}}}
 
 
-def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False):
+def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, agent="", agent_may_run=False, slack_secret="", slack_users=(), alerts=None):
     if len(admin or "") < 24 or len(worker or "") < 24 or admin == worker:
         raise SystemExit("Set ROWHAWK_ADMIN_TOKEN and ROWHAWK_WORKER_TOKEN to two different values of 24 or more characters. 'rowhawk token' makes one")
     tokens = {"admin": admin.encode(), "worker": worker.encode()}
+    if agent:
+        if len(agent) < 24 or agent in (admin, worker):
+            raise SystemExit("ROWHAWK_AGENT_TOKEN must be 24 or more characters, and different from the other two")
+        tokens["agent"] = agent.encode()
+    if slack_secret and not slack_users:
+        raise SystemExit("Set ROWHAWK_SLACK_USERS to the Slack member IDs that may use RowHawk, for example U012AB3CD,U045EF6GH")
+    once = connect.Once()
+    store.agent_may_run, store.agent_limit, store.alerts = agent_may_run, connect.Limit(), alerts
 
     class Handler(BaseHTTPRequestHandler):
         server_version, sys_version, timeout = "RowHawk", "", 30
@@ -143,6 +165,13 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False):
                 return {"ok": True, "version": __version__}
             if self.command == "GET" and path == "/openapi.json":
                 return openapi()
+            if self.command == "POST" and path == "/v1/slack" and slack_secret:
+                raw = self._raw(20_000)
+                if not connect.slack_ok(slack_secret, self.headers.get("X-Slack-Request-Timestamp"), self.headers.get("X-Slack-Signature"), raw):
+                    raise Refused(401, "This request was not signed by Slack")
+                if not once.first_time(self.headers.get("X-Slack-Signature")):
+                    raise Refused(409, "This request was already answered")
+                return {"response_type": "ephemeral", "text": connect.slack_answer(store, raw, set(slack_users), store.agent_limit)}
             given = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip().encode()
             roles = [r for r, t in tokens.items() if hmac.compare_digest(given, t)]
             if not roles:
@@ -155,13 +184,16 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False):
                     return fn(store, m.groups(), self._body() if method != "GET" else {})
             raise Refused(404, "No such address. See /openapi.json")
 
-        def _body(self):
+        def _raw(self, limit=LIMIT):
             size = self.headers.get("Content-Length") or "0"
-            if not size.isdigit() or int(size) > LIMIT:
+            if not size.isdigit() or int(size) > limit:
                 self.close_connection = True
                 raise Refused(413, "The request is too big")
+            return self.rfile.read(int(size))
+
+        def _body(self):
             try:
-                body = json.loads(self.rfile.read(int(size)) or b"{}")
+                body = json.loads(self._raw() or b"{}")
             except (ValueError, RecursionError):
                 raise Refused(400, "The request is not valid JSON") from None
             if not isinstance(body, dict):
