@@ -82,6 +82,10 @@ class Lab:
         if self.mode == "ELT":
             e = engine("c")
             for s in ("raw", "mart"):
+                if kind == "bigquery":               # the stand-in has no DROP SCHEMA
+                    e.con.delete_dataset(s, delete_contents=True, not_found_ok=True)
+                    e.con.create_dataset(s)
+                    continue
                 e.run(f"DROP SCHEMA IF EXISTS {s} CASCADE")
                 e.run(f"CREATE SCHEMA {s}")
             e.close()
