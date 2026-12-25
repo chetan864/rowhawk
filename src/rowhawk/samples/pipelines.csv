@@ -1,0 +1,4 @@
+pipeline_id,mode,connection,sources,join_condition,filter_condition,select_columns,target,load_type,merge_keys,watermark_column,lookback_minutes,delete_condition,quality_checks,run_order,active
+customers_clean,ELT,warehouse,c=raw.customers,,,c.customer_id; UPPER(c.customer_name) AS customer_name; c.city,mart.customers,full,,,,,not_null:customer_id; unique:customer_id,1,Y
+sales,ELT,warehouse,o=raw.orders; c=raw.customers; p=raw.products,c: o.customer_id = c.customer_id | left p: o.product_id = p.product_id,,o.order_id; c.city; p.product_name; o.quantity; o.quantity * p.price AS amount; o.updated_at,mart.sales,merge,order_id,o.updated_at,1440,o.status = 'CANCELLED',min_rows:1,1,Y
+sales_by_city,ELT,warehouse,s=mart.sales,,,s.city; SUM(s.amount) AS total_amount; COUNT(*) AS orders,mart.sales_by_city,full,,,,,not_null:city,2,Y

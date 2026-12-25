@@ -1,0 +1,40 @@
+name: release
+# Publishes the free RowHawk package to PyPI when a GitHub release (tag v<version>) is published.
+# Uses PyPI trusted publishing (OIDC): no password or API token is stored anywhere.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - name: Check the tag matches the package version
+        run: |
+          v=$(PYTHONPATH=src python -c "import rowhawk;print(rowhawk.__version__)")
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match version $v"; exit 1; }
+      - run: pip install -e ".[duckdb]" pytest build twine
+      - run: pytest -q -k "not engines or duckdb"
+      - run: python -m build
+      - run: twine check dist/*
+      - uses: actions/upload-artifact@v4
+        with: {name: dist, path: dist/}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/rowhawk/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: dist, path: dist/}
+      - uses: pypa/gh-action-pypi-publish@release/v1

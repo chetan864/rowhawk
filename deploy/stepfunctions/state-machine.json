@@ -1,0 +1,20 @@
+{
+  "Comment": "Run the RowHawk Glue job and send an alert if it fails. Change the job name and the topic.",
+  "StartAt": "RunRowHawk",
+  "States": {
+    "RunRowHawk": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": { "JobName": "rowhawk" },
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "SendAlert" }],
+      "End": true
+    },
+    "SendAlert": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": { "TopicArn": "arn:aws:sns:REGION:ACCOUNT:rowhawk-alerts", "Subject": "RowHawk run failed", "Message": "Open the Glue job's log and look for ERROR lines." },
+      "Next": "Failed"
+    },
+    "Failed": { "Type": "Fail" }
+  }
+}

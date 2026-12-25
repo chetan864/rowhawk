@@ -1,0 +1,77 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: RowHawk on AWS Glue, with a budget alert that is made before anything can run.
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: AWS sends the budget alert here
+  MonthlyBudgetUSD:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: You get an email at 50%, 80% and 100% of this amount. It is an alert, not a hard stop
+Resources:
+  Budget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub "${AWS::StackName}-monthly"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref MonthlyBudgetUSD, Unit: USD}
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+  Bucket:
+    Type: AWS::S3::Bucket
+    DependsOn: Budget
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: old-versions, Status: Enabled, NoncurrentVersionExpiration: {NoncurrentDays: 30}}
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: glue.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: rowhawk
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: [s3:GetObject, s3:PutObject, s3:DeleteObject], Resource: !Sub "${Bucket.Arn}/*"}
+              - {Effect: Allow, Action: [s3:ListBucket, s3:GetBucketLocation], Resource: !GetAtt Bucket.Arn}
+              - {Effect: Allow, Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents], Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*"}
+              - {Effect: Allow, Action: cloudwatch:PutMetricData, Resource: "*", Condition: {StringEquals: {"cloudwatch:namespace": Glue}}}
+  Job:
+    Type: AWS::Glue::Job
+    DependsOn: Budget
+    Properties:
+      Name: !Ref AWS::StackName
+      Role: !GetAtt Role.Arn
+      GlueVersion: "5.1"
+      WorkerType: G.1X
+      NumberOfWorkers: 2            # the smallest Spark job
+      Timeout: 15                   # minutes; a stuck job stops here
+      MaxRetries: 0
+      ExecutionProperty: {MaxConcurrentRuns: 1}
+      Command: {Name: glueetl, PythonVersion: "3", ScriptLocation: !Sub "s3://${Bucket}/rowhawk/job.py"}
+      DefaultArguments:
+        --additional-python-modules: !Sub "s3://${Bucket}/rowhawk/rowhawk-0.1.0-py3-none-any.whl"
+        --mode: alone
+        --control: !Sub "s3://${Bucket}/rowhawk/pipelines.csv"
+        --config: !Sub "s3://${Bucket}/rowhawk/worker.toml"
+        --history: !Sub "s3://${Bucket}/rowhawk/control.db"
+        --enable-continuous-cloudwatch-log: "true"
+        --TempDir: !Sub "s3://${Bucket}/tmp/"
+Outputs:
+  BucketName: {Value: !Ref Bucket}
+  JobName: {Value: !Ref Job}

@@ -1,0 +1,123 @@
+# RowHawk
+
+**Fifty copied jobs mean fifty places to fix one bug. With RowHawk, a new data pipeline is a new row in a table, not a new job.**
+
+One engine reads a control table: what to read, how to join it, where to write it. It runs ETL on Spark and ELT inside your warehouse, on the cloud you already use.
+
+```
+pip install "rowhawk[duckdb]"
+rowhawk demo
+```
+
+Website and guide: https://chetan864.github.io/rowhawk/
+
+## How to use it: Kiran's first pipeline
+
+Kiran's team copies a Glue job every time someone needs a new table. Today he adds a row instead.
+
+1. **See it work.** `rowhawk demo` runs three pipelines on made-up data.
+2. **Get the files.** `rowhawk init my-pipelines`, then `cd my-pipelines`. `pipelines.csv` is the control table. `worker.toml` holds the settings.
+3. **Add a row** to `pipelines.csv`, then run `rowhawk check pipelines.csv`. If something is wrong, it names the pipeline and the column.
+4. **Read the SQL first.** `rowhawk sql pipelines.csv --dialect snowflake`
+5. **Run it.** `rowhawk run pipelines.csv --load-raw raw`. Run it twice: nothing is repeated.
+
+## Two planes, kept apart
+
+```
+ CONTROL PLANE                              DATA PLANE (inside your cloud, one for each cloud)
+ what should run, who changed it,           holds the passwords, reads and writes the data
+ how it went, what it cost
+                      <---- asks for work ----
+ pipelines, history,  ----- one row --------->   Spark: Glue, EMR, Dataproc, Databricks
+ runs, budgets        <---- status, counts ---   SQL: Snowflake, BigQuery, Redshift, Postgres
+```
+
+- The control plane never connects to the data plane, and never sees rows or passwords. The data plane calls out; no door is opened into your network.
+- The data plane sends back a status, a row count, the time taken, an estimated cost, the newest timestamp and a short message. The full database error stays in its own log, because errors often quote data.
+- The data plane has the last word. It checks each row again, and its settings say which tables it may read and write.
+- If the control plane can't be reached just before a load, nothing is loaded.
+
+```
+# control plane
+export ROWHAWK_ADMIN_TOKEN=$(rowhawk token) ROWHAWK_WORKER_TOKEN=$(rowhawk token)
+rowhawk serve
+
+# data plane: set ROWHAWK_TOKEN to the worker token
+rowhawk worker --config worker.toml
+
+# you, or your scheduler: set ROWHAWK_TOKEN to the admin token
+rowhawk push pipelines.csv
+rowhawk trigger --wait
+```
+
+## The control table
+
+| Column | What to write | Example |
+|---|---|---|
+| pipeline_id | a simple name | `sales` |
+| mode | `ETL` (Spark) or `ELT` (warehouse) | `ELT` |
+| connection | a name from the data plane's settings | `snow` |
+| sources | alias=schema.table; the first one drives the join | `o=raw.orders; c=raw.customers` |
+| join_condition | alias and match, split by a bar | `c: o.customer_id = c.customer_id` or `left c: ...` |
+| filter_condition | optional | `o.quantity > 0` |
+| select_columns | expressions, split by `;` | `o.order_id; o.quantity * p.price AS amount` |
+| target | schema.table | `mart.sales` |
+| load_type | `full`, `append` or `merge` | `merge` |
+| merge_keys | output columns that identify a row | `order_id` |
+| watermark_column | a date or time, to read only new rows | `o.updated_at` |
+| lookback_minutes | read this much again, for late rows | `1440` |
+| delete_condition | remove these rows from the target | `o.status = 'CANCELLED'` |
+| quality_checks | `not_null:col; unique:col; min_rows:n` | `unique:order_id` |
+| run_order | lower numbers run first | `1` |
+| active | `Y` or `N` | `Y` |
+
+Functions you can use: SUM, COUNT, AVG, MIN, MAX, COALESCE, UPPER, LOWER, TRIM, ROUND, ABS, CAST, CASE and CONCAT. Rows hold pieces of SQL, so anything else, such as a second statement, a subquery or a comment, is refused.
+
+## Where it runs, and what has been tested
+
+| | Service | Tested |
+|---|---|---|
+| ELT | DuckDB, Postgres | Yes, on the real thing |
+| ELT | Snowflake | With Snowflake's own connector and a local stand-in. Not on a Snowflake account yet |
+| ELT | Redshift | Its SQL runs on Postgres. Not on a Redshift cluster yet |
+| ELT | BigQuery | See the "BigQuery" job in this repository's tests. Not on a Google account yet |
+| ETL | Spark on one computer | Yes, Spark 3.5 and 4.0 |
+| ETL | AWS Glue 5.1 | The job script runs locally against a stand-in for S3. Not on AWS yet |
+| ETL | EMR, Dataproc, Databricks, Azure Synapse | Same Spark engine, starter files in `deploy/`. Not run there yet |
+
+One row works inside one connection. To join Snowflake data with BigQuery data, bring both into one place first.
+
+## Keep the cost down
+
+Cloud services cost money. Before the first run, look up your provider's price for the service you use, put it in `worker.toml` as `price_per_hour`, and set a budget alert with the provider.
+
+```
+rowhawk budget lake 5 --action block     # no new pipeline starts on "lake" after an estimated 5 this month
+rowhawk costs
+```
+
+RowHawk's cost is an estimate: the time each pipeline took x your price. It leaves out start-up time, minimum charges, storage and services that charge by data read, such as BigQuery on demand. A pipeline that is already running is not stopped. Your cloud bill is what counts, so set the provider's own alert too. `deploy/glue/template.yaml` makes an AWS budget alert before it makes anything else.
+
+## Why not just use dbt?
+
+dbt is great for SQL inside the warehouse. RowHawk also covers Spark jobs outside it, and adding a pipeline needs no code. If all your work is SQL in one warehouse and your team likes writing models, use dbt. They also work side by side: RowHawk can load the tables that dbt builds on.
+
+## Limits to know
+
+- **Use it for the common work**: copy, join, filter, total and load. Write a normal job for complex logic, or the table becomes harder to read than code.
+- With `table_format = "parquet"`, each run rewrites the whole target and keeps old versions, so set a cleanup rule. Use `"iceberg"` for big tables.
+- Late rows older than `lookback_minutes` are missed. `--reload` reads everything again.
+- Rows with an empty watermark are not read. An append can miss a late row with the same timestamp as the last run, and can repeat rows if the machine stops between the load and the report. Prefer merge.
+- If a target already exists and you add a column to `select_columns`, add the column to the target first.
+- The control plane is one process with one SQLite file. Back that file up.
+- RowHawk sends nothing to an AI model.
+
+## For your scheduler and your cloud
+
+`deploy/` has an AWS Glue setup (CloudFormation), an Airflow DAG, a Step Functions state machine, and starter files for Dataproc and Databricks. The API is described at `/openapi.json` on your control plane.
+
+## Made for your setup
+
+RowHawk can be connected to other databases and systems, and large-data support can be added, on request. RowHawk is for sale: to buy the whole app, email chetan.vs9202@gmail.com. Ideas and problems: open an issue here.
+
+MIT licence.

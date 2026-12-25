@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rowhawk"
+dynamic = ["version"]
+description = "Add a data pipeline by adding a row. ETL on Spark and ELT on Snowflake, BigQuery and Redshift, with separate control and data planes."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "Chetan Kakkireni" }]
+keywords = ["etl", "elt", "data pipeline", "control table", "metadata driven", "spark", "aws glue", "snowflake", "bigquery", "redshift"]
+classifiers = ["Programming Language :: Python :: 3", "Operating System :: OS Independent", "Intended Audience :: Developers"]
+dependencies = ["sqlglot>=26,<31"]
+
+[project.optional-dependencies]
+duckdb = ["duckdb"]
+postgres = ["psycopg[binary]"]
+redshift = ["redshift-connector"]
+snowflake = ["snowflake-connector-python"]
+bigquery = ["google-cloud-bigquery"]
+spark = ["pyspark>=3.5"]
+
+[project.urls]
+Homepage = "https://chetan864.github.io/rowhawk/"
+Source = "https://github.com/chetan864/rowhawk"
+
+[project.scripts]
+rowhawk = "rowhawk.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rowhawk = ["samples/*", "samples/raw/*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "rowhawk.__version__" }

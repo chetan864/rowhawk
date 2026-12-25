@@ -1,0 +1,269 @@
+"""rowhawk: the command line."""
+import argparse
+import json
+import logging
+import os
+import pathlib
+import secrets
+import shutil
+import sys
+import time
+
+from . import __version__
+from .client import ApiError, Client
+from .spec import ControlError, check_set, is_active, parse_row, read_csv
+
+SAMPLES = pathlib.Path(__file__).parent / "samples"
+
+
+class LocalClient:
+    """Both planes in one process, for a laptop. The data plane still gets only the same four calls."""
+
+    def __init__(self, store):
+        self.claim, self.heartbeat, self.report = store.claim, store.heartbeat, store.report
+
+
+def table(rows, cols):
+    rows = [[("" if r.get(c) is None else str(r.get(c))) for c in cols] for r in rows]
+    wide = [max(len(c), *(len(r[i]) for r in rows)) if rows else len(c) for i, c in enumerate(cols)]
+    for r in [[c.replace("_", " ").upper() for c in cols], *rows]:
+        print("  ".join(v.ljust(w) for v, w in zip(r, wide)).rstrip())
+
+
+def show_run(run):
+    table(run["tasks"], ["pipeline_id", "status", "rows", "seconds", "cost", "watermark", "message"])
+    print(f"Run {run['run_id']}: {run['status']}")
+    return 0 if run["status"] == "OK" else 1
+
+
+def load_raw(folder, path):
+    """For the demo: put the sample CSV files in DuckDB as raw tables."""
+    import duckdb
+    con = duckdb.connect(str(path))
+    con.execute("CREATE SCHEMA IF NOT EXISTS raw; CREATE SCHEMA IF NOT EXISTS mart;")
+    for f in sorted(pathlib.Path(folder).glob("*.csv")):
+        con.execute(f"CREATE OR REPLACE TABLE raw.{f.stem} AS SELECT * FROM read_csv_auto(?, header = true)", [str(f)])
+    con.close()
+
+
+def cmd_init(a):
+    out = pathlib.Path(a.folder)
+    out.mkdir(parents=True, exist_ok=True)
+    for name in ("pipelines.csv", "worker.toml", "raw"):
+        if (out / name).exists():
+            raise SystemExit(f"{out / name} is already there, so nothing was changed. Use another folder")
+    shutil.copy(SAMPLES / "pipelines.csv", out)
+    shutil.copy(SAMPLES / "worker.toml", out)
+    shutil.copytree(SAMPLES / "raw", out / "raw")
+    print(f"Made {out}/pipelines.csv (your control table), worker.toml (your settings) and raw/ (sample data)")
+
+
+def cmd_demo(a):
+    try:
+        import duckdb  # noqa: F401
+    except ImportError:
+        raise SystemExit('The demo needs one more package. Run: pip install "rowhawk[duckdb]"') from None
+    import tempfile
+    import threading
+
+    from .control.server import make_server
+    from .control.store import Store
+    from .data.worker import Worker, load_config
+    folder = pathlib.Path(tempfile.mkdtemp(prefix="rowhawk-demo-"))
+    load_raw(SAMPLES / "raw", folder / "warehouse.duckdb")
+    admin, worker = secrets.token_hex(16), secrets.token_hex(16)
+    srv = make_server(Store(str(folder / "control.db")), admin, worker, port=0, quiet=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+    print(f"1. The control plane is running at {url}")
+    boss = Client(url, admin)
+    rows = read_csv(SAMPLES / "pipelines.csv")
+    boss.call("PUT", "/v1/pipelines", {"rows": rows, "changed_by": "demo"})
+    print(f"2. It has {len(rows)} pipelines, one for each row of the control table")
+    run = boss.call("POST", "/v1/runs", {})["run_id"]
+    cfg = load_config((SAMPLES / "worker.toml").read_text().replace('path = "warehouse.duckdb"', f"path = '{(folder / 'warehouse.duckdb').as_posix()}'"))
+    print("3. The data plane asks for work and runs it next to the data\n")
+    Worker(Client(url, worker), cfg).drain()
+    code = show_run(boss.call("GET", f"/v1/runs/{run}"))
+    import duckdb
+    print("\nThe result (made-up data):")
+    con = duckdb.connect(str(folder / "warehouse.duckdb"), read_only=True)
+    for r in con.execute("SELECT city, total_amount, orders FROM mart.sales_by_city ORDER BY 1").fetchall():
+        print(f"  {r[0]}: sales {r[1]:,}, orders {r[2]}")
+    con.close()
+    srv.shutdown()
+    print("\nNext: 'rowhawk init my-pipelines' makes files you can change")
+    return code
+
+
+def cmd_check(a):
+    pipes = check_set(read_csv(a.control))
+    print(f"All good: {len(pipes)} active pipelines")
+    table([{"order": p.order, "pipeline": p.id, "mode": p.mode, "connection": p.connection, "target": p.target, "load": p.load} for p in pipes],
+          ["order", "pipeline", "mode", "connection", "target", "load"])
+
+
+def cmd_sql(a):
+    from .sqlgen import preview
+    for r in read_csv(a.control):
+        p = parse_row(r)
+        if (a.pipeline or p.id) == p.id and (a.pipeline or is_active(r)):
+            print(f"-- {p.id}\n{preview(p, a.dialect)}")
+
+
+def cmd_run(a):
+    from .control.store import Store
+    from .data.worker import Worker, load_config
+    store = Store(a.db)
+    store.save(read_csv(a.control), "file")
+    cfg = load_config(pathlib.Path(a.config).read_text())
+    if a.load_raw:
+        c = next((c for c in cfg["connections"].values() if c["type"] == "duckdb"), None)
+        if not c:
+            raise SystemExit("--load-raw needs a duckdb connection")
+        load_raw(a.load_raw, c["path"])
+    run = store.start(a.pipeline or None, a.reload)
+    Worker(LocalClient(store), cfg).drain(patience=0)
+    return show_run(store.run(run))
+
+
+def cmd_serve(a):
+    from .control.server import make_server
+    from .control.store import Store
+    srv = make_server(Store(a.db), os.environ.get("ROWHAWK_ADMIN_TOKEN"), os.environ.get("ROWHAWK_WORKER_TOKEN"), a.host, a.port)
+    print(f"Control plane at http://{a.host}:{srv.server_port} (press Ctrl+C to stop)")
+    if a.host not in ("127.0.0.1", "localhost", "::1"):
+        print("Other computers can reach it now. Put it behind HTTPS, because tokens travel with each call")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_worker(a):
+    from .data.worker import Worker, load_config
+    cfg = load_config(pathlib.Path(a.config).read_text())
+    w = Worker(Client.from_env(os.environ.get("ROWHAWK_URL") or cfg.get("control_url")), cfg)
+    if a.once:
+        done = w.drain()
+        return 1 if any(r.status != "OK" for _, r in done) else 0
+    print(f"Data plane '{w.name}' is asking for work (press Ctrl+C to stop)")
+    try:
+        w.forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_push(a):
+    changed = Client.from_env(a.url).call("PUT", "/v1/pipelines", {"rows": read_csv(a.control), "changed_by": a.by})["changed"]
+    print("Changed: " + ", ".join(changed) if changed else "Nothing changed")
+
+
+def cmd_trigger(a):
+    c = Client.from_env(a.url)
+    run = c.call("POST", "/v1/runs", {"pipelines": a.pipeline or None, "reload": a.reload})["run_id"]
+    if not a.wait:
+        print(f"Started run {run}. A data plane picks it up when it next asks for work")
+        return 0
+    end = time.monotonic() + a.timeout * 60
+    while (got := c.call("GET", f"/v1/runs/{run}"))["status"] == "RUNNING":
+        if time.monotonic() > end:
+            raise SystemExit(f"Run {run} is still not finished. Is a data plane running for its connection?")
+        time.sleep(5)
+    return show_run(got)
+
+
+def cmd_runs(a):
+    c = Client.from_env(a.url)
+    if a.run_id:
+        show_run(c.call("GET", f"/v1/runs/{a.run_id}"))
+    else:
+        table(c.call("GET", "/v1/runs")["runs"], ["run_id", "created_at", "pipelines", "ok", "failed", "skipped", "open", "cost"])
+
+
+COSTS = ["connection", "month", "cost", "budget", "action", "state", "seconds", "rows"]
+
+
+def cmd_costs(a):
+    table(Client.from_env(a.url).call("GET", "/v1/costs")["costs"], COSTS)
+    print("Costs are estimates: run time x the price_per_hour in the data plane's settings. Your cloud bill is what counts")
+
+
+def cmd_budget(a):
+    table(Client.from_env(a.url).call("PUT", "/v1/budgets", {"connection": a.connection, "monthly": a.monthly, "action": a.action, "changed_by": a.by})["costs"], COSTS)
+
+
+def cmd_token(a):
+    print(secrets.token_urlsafe(32))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="rowhawk", description="Add a data pipeline by adding a row.")
+    p.add_argument("--version", action="version", version=f"rowhawk {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    def add(name, fn, about):
+        s = sub.add_parser(name, help=about, description=about)
+        s.set_defaults(fn=fn)
+        return s
+    add("demo", cmd_demo, "See both planes work on made-up data")
+    add("init", cmd_init, "Make a starter control table and settings file").add_argument("folder")
+    add("check", cmd_check, "Check a control table without running it").add_argument("control")
+    s = add("sql", cmd_sql, "Show the SQL without running it")
+    s.add_argument("control")
+    from .sqlgen import DIALECTS
+    s.add_argument("--dialect", choices=DIALECTS, default="duckdb")
+    s.add_argument("--pipeline")
+    s = add("run", cmd_run, "Run a control table on this computer, with both planes in one process")
+    s.add_argument("control")
+    s.add_argument("--config", default="worker.toml")
+    s.add_argument("--db", default="control.db", help="the run history")
+    s.add_argument("--load-raw", metavar="FOLDER", help="first load this folder's CSV files into DuckDB as raw tables")
+    s.add_argument("--pipeline", action="append")
+    s.add_argument("--reload", action="store_true", help="read everything again from the start")
+    s = add("serve", cmd_serve, "Start the control plane")
+    s.add_argument("--db", default="control.db")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8080)
+    s = add("worker", cmd_worker, "Start a data plane")
+    s.add_argument("--config", default="worker.toml")
+    s.add_argument("--once", action="store_true", help="stop when there is no work left")
+    s = add("push", cmd_push, "Send a control table to the control plane")
+    s.add_argument("control")
+    s = add("trigger", cmd_trigger, "Start a run")
+    s.add_argument("--pipeline", action="append")
+    s.add_argument("--reload", action="store_true")
+    s.add_argument("--wait", action="store_true")
+    s.add_argument("--timeout", type=int, default=120, help="minutes to wait")
+    add("runs", cmd_runs, "List runs, or show one").add_argument("run_id", nargs="?")
+    add("costs", cmd_costs, "This month's estimated cost, and the budgets")
+    s = add("budget", cmd_budget, "Set a monthly budget for a connection")
+    s.add_argument("connection")
+    s.add_argument("monthly", type=float)
+    s.add_argument("--action", choices=["warn", "block"], default="block")
+    add("token", cmd_token, "Make a random token")
+    for name in ("push", "trigger", "runs", "costs", "budget"):
+        sub.choices[name].add_argument("--url", help="the control plane's address (or set ROWHAWK_URL)")
+    for name in ("push", "budget"):
+        sub.choices[name].add_argument("--by", default=os.environ.get("USER") or os.environ.get("USERNAME") or "cli", help="your name, for the change history")
+    a = p.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING if a.cmd in ("demo", "run") else logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("snowflake").setLevel(logging.WARNING)
+    from .data.worker import ConfigError
+    try:
+        return a.fn(a) or 0
+    except ControlError as e:
+        print(f"The control table needs a fix. {e}", file=sys.stderr)
+    except ConfigError as e:
+        print(f"The settings file needs a fix. {e}", file=sys.stderr)
+    except FileNotFoundError as e:
+        print(f"This file isn't there: {e.filename}", file=sys.stderr)
+    except ApiError as e:
+        print(str(e), file=sys.stderr)
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"That didn't work: {e}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

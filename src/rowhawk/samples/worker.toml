@@ -1,0 +1,40 @@
+# The data plane's settings. This file stays inside your own cloud. Passwords never go in it: use "env:NAME".
+control_url = "http://127.0.0.1:8080"
+name = "my-laptop"
+
+[allow]                       # whatever the control plane asks for, only these tables can be used
+read = ["raw.*", "mart.*"]
+write = ["mart.*"]
+
+[connections.warehouse]
+type = "duckdb"
+path = "warehouse.duckdb"
+price_per_hour = 0            # look up your provider's price; RowHawk uses it to estimate each run's cost
+
+# [connections.snow]
+# type = "snowflake"
+# account = "env:SNOWFLAKE_ACCOUNT"
+# user = "env:SNOWFLAKE_USER"
+# private_key_file = "env:SNOWFLAKE_KEY_FILE"
+# warehouse = "ETL_WH"
+# database = "SALES"
+# price_per_hour = 2.0
+
+# [connections.bq]
+# type = "bigquery"           # sign-in comes from Google's own default credentials
+# project = "my-project"
+# location = "asia-south1"
+
+# [connections.redshift]
+# type = "redshift"
+# host = "env:REDSHIFT_HOST"
+# database = "dev"
+# user = "env:REDSHIFT_USER"
+# password = "env:REDSHIFT_PASSWORD"
+
+# [connections.lake]
+# type = "spark"              # Glue, EMR, Dataproc, Databricks, Azure Synapse, or a laptop
+# root = "s3://my-bucket/data"      # or gs://... or abfss://...
+# raw_format = "parquet"
+# table_format = "parquet"    # "iceberg" for big tables
+# price_per_hour = 0.88

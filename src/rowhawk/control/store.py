@@ -1,0 +1,207 @@
+"""The control plane's memory: every version of every row, and every run. SQLite, one file."""
+import datetime as dt
+import json
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+
+from ..spec import FIELDS, ControlError, check_set, is_active, parse_row
+
+LEASE_SECONDS = 120
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+
+
+class Store:
+    def __init__(self, path=":memory:", lease_seconds=LEASE_SECONDS, clock=time.time):
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
+        self.db.row_factory = sqlite3.Row
+        self.lock, self.lease_seconds, self.clock = threading.RLock(), lease_seconds, clock
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS pipelines (id TEXT, version INT, row TEXT, changed_by TEXT, changed_at TEXT, PRIMARY KEY (id, version));
+            CREATE TABLE IF NOT EXISTS tasks (task_id TEXT PRIMARY KEY, run_id TEXT, pipeline_id TEXT, version INT, connection TEXT,
+                target TEXT, ord INT, fresh INT, fingerprint TEXT, status TEXT, lease TEXT, lease_until REAL, worker TEXT, since TEXT,
+                rows INT, watermark TEXT, message TEXT, seconds REAL DEFAULT 0, cost REAL DEFAULT 0, created_at TEXT, started_at TEXT, ended_at TEXT);
+            CREATE TABLE IF NOT EXISTS budgets (connection TEXT PRIMARY KEY, monthly REAL, action TEXT, changed_by TEXT, changed_at TEXT);
+            CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status);
+            CREATE INDEX IF NOT EXISTS tasks_pipeline ON tasks (pipeline_id, fingerprint, status);
+        """)
+
+    @contextmanager
+    def _tx(self):
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self.db
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
+    def _all(self, sql, *args):
+        with self.lock:
+            return [dict(r) for r in self.db.execute(sql, args)]
+
+    # ---- the control table
+    def pipelines(self):
+        rows = self._all("SELECT * FROM pipelines p WHERE version = (SELECT MAX(version) FROM pipelines WHERE id = p.id) ORDER BY id")
+        return [{"id": r["id"], "version": r["version"], "changed_by": r["changed_by"], "changed_at": r["changed_at"], "row": json.loads(r["row"])} for r in rows]
+
+    def history(self, pid):
+        return [{**r, "row": json.loads(r["row"])} for r in self._all("SELECT * FROM pipelines WHERE id = ? ORDER BY version DESC", pid)]
+
+    def save(self, rows, who):
+        """Add or change rows. The whole table is checked first; if one row is wrong, nothing is saved."""
+        rows = [{k: str(r.get(k) if r.get(k) is not None else "").strip() for k in FIELDS} if isinstance(r, dict) and not set(r) - set(FIELDS) else r for r in rows]
+        for r in rows:
+            parse_row(r)
+        with self._tx() as db:
+            table = {p["id"]: p for p in self.pipelines()}
+            merged = {i: p["row"] for i, p in table.items()}
+            if len({r["pipeline_id"] for r in rows}) != len(rows):
+                raise ControlError("the same pipeline_id is sent twice")
+            merged.update({r["pipeline_id"]: r for r in rows})
+            check_set(list(merged.values()))
+            changed = []
+            for r in rows:
+                old = table.get(r["pipeline_id"])
+                if old and old["row"] == r:
+                    continue
+                db.execute("INSERT INTO pipelines VALUES (?,?,?,?,?)", (r["pipeline_id"], old["version"] + 1 if old else 1, json.dumps(r), who[:100], now()))
+                changed.append(r["pipeline_id"])
+            return changed
+
+    # ---- money
+    def costs(self):
+        """This month's estimated cost of each connection (UTC months), next to its budget."""
+        month = now()[:7]
+        spent = {r["connection"]: r for r in self._all("SELECT connection, SUM(cost) AS cost, SUM(seconds) AS seconds, SUM(rows) AS rows FROM tasks "
+                                                       "WHERE substr(ended_at, 1, 7) = ? GROUP BY connection", month)}
+        limits = {r["connection"]: r for r in self._all("SELECT * FROM budgets")}
+        out = []
+        for c in sorted(set(spent) | set(limits)):
+            s, b = spent.get(c, {}), limits.get(c)
+            cost = round(s.get("cost") or 0, 4)
+            state = "no budget" if not b else "over" if cost >= b["monthly"] else "near" if cost >= 0.8 * b["monthly"] else "ok"
+            out.append({"connection": c, "month": month, "cost": cost, "seconds": round(s.get("seconds") or 0, 1), "rows": s.get("rows") or 0,
+                        "budget": b["monthly"] if b else None, "action": b["action"] if b else None, "state": state})
+        return out
+
+    def set_budget(self, connection, monthly, action, who):
+        if isinstance(monthly, bool) or not isinstance(monthly, (int, float)) or not 0 <= monthly < 1e9 or action not in ("warn", "block"):
+            raise ControlError("a budget needs a monthly amount and an action: warn or block")
+        with self._tx() as db:
+            db.execute("INSERT OR REPLACE INTO budgets VALUES (?,?,?,?,?)", (connection, monthly, action, who[:100], now()))
+
+    def _over(self, connection):
+        return next((c for c in self.costs() if c["connection"] == connection and c["state"] == "over" and c["action"] == "block"), None)
+
+    # ---- runs
+    def start(self, only=None, reload=False):
+        """Queue the active pipelines, or only the named ones. reload reads everything again from the start."""
+        with self._tx() as db:
+            table = {p["id"]: p for p in self.pipelines()}
+            pipes = check_set([p["row"] for p in table.values()])
+            if only:
+                missing = sorted(set(only) - {p.id for p in pipes})
+                if missing:
+                    raise ControlError(f"no active pipeline with this name: {', '.join(missing)}")
+                pipes = [p for p in pipes if p.id in set(only)]
+            if not pipes:
+                raise ControlError("there is no active pipeline to run")
+            if reload and any(p.load == "append" for p in pipes):
+                raise ControlError("an append pipeline can't be reloaded, because its rows would be added twice: " + ", ".join(p.id for p in pipes if p.load == "append"))
+            run_id = secrets.token_hex(6)
+            for p in pipes:
+                db.execute("INSERT INTO tasks (task_id, run_id, pipeline_id, version, connection, target, ord, fresh, fingerprint, status, created_at) "
+                           "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (secrets.token_hex(8), run_id, p.id, table[p.id]["version"], p.connection, p.target.lower(),
+                                                              p.order, int(reload), p.fingerprint, "WAITING", now()))
+            return run_id
+
+    def _expire(self, db):
+        for t in db.execute("SELECT * FROM tasks WHERE status = 'RUNNING' AND lease_until < ?", (self.clock(),)).fetchall():
+            self._finish(db, t, "FAILED", 0, "", "The data plane stopped reporting")
+
+    def _finish(self, db, t, status, rows, watermark, message, seconds=0, cost=0):
+        db.execute("UPDATE tasks SET status = ?, rows = ?, watermark = ?, message = ?, lease = NULL, seconds = ?, cost = ?, ended_at = ? WHERE task_id = ?",
+                   (status, rows, watermark, message, seconds, cost, now(), t["task_id"]))
+        if status == "FAILED":
+            db.execute("UPDATE tasks SET status = 'SKIPPED', message = 'An earlier step failed', ended_at = ? "
+                       "WHERE run_id = ? AND status = 'WAITING' AND ord > ?", (now(), t["run_id"], t["ord"]))
+
+    def claim(self, worker, connections):
+        with self._tx() as db:
+            self._expire(db)
+            marks = ",".join("?" * len(connections))
+            waiting = db.execute(f"SELECT * FROM tasks WHERE status = 'WAITING' AND connection IN ({marks}) ORDER BY rowid", connections).fetchall()
+            for t in waiting:
+                blocked = db.execute(
+                    "SELECT 1 FROM tasks WHERE (run_id = ? AND ord < ? AND status IN ('WAITING','RUNNING')) "       # an earlier step
+                    "OR (status = 'RUNNING' AND (pipeline_id = ? OR (connection = ? AND target = ?))) LIMIT 1",     # never two loads of one table
+                    (t["run_id"], t["ord"], t["pipeline_id"], t["connection"], t["target"])).fetchone()
+                if blocked:
+                    continue
+                if self._over(t["connection"]):
+                    self._finish(db, t, "FAILED", 0, "", f"Budget: {t['connection']} has reached its monthly limit, so this did not run")
+                    return {"task": None, "waiting": len(waiting) - 1}
+                row = json.loads(db.execute("SELECT row FROM pipelines WHERE id = ? AND version = ?", (t["pipeline_id"], t["version"])).fetchone()[0])
+                last = None if t["fresh"] else db.execute(
+                    "SELECT watermark FROM tasks WHERE pipeline_id = ? AND fingerprint = ? AND status = 'OK' AND watermark <> '' "
+                    "ORDER BY watermark DESC LIMIT 1", (t["pipeline_id"], t["fingerprint"])).fetchone()
+                since, lease = last[0] if last else None, secrets.token_hex(16)
+                db.execute("UPDATE tasks SET status = 'RUNNING', worker = ?, lease = ?, lease_until = ?, since = ?, started_at = ? WHERE task_id = ?",
+                           (worker, lease, self.clock() + self.lease_seconds, since, now(), t["task_id"]))
+                return {"task": {"task_id": t["task_id"], "run_id": t["run_id"], "pipeline_id": t["pipeline_id"], "row": row, "since": since,
+                                 "lease": lease, "lease_seconds": self.lease_seconds}, "waiting": len(waiting) - 1}
+            return {"task": None, "waiting": len(waiting)}
+
+    def _held(self, db, task_id, lease):
+        self._expire(db)
+        t = db.execute("SELECT * FROM tasks WHERE task_id = ? AND status = 'RUNNING'", (task_id,)).fetchone()
+        return t if t and secrets.compare_digest(str(t["lease"]), str(lease)) else None
+
+    def heartbeat(self, task_id, lease):
+        with self._tx() as db:
+            if not self._held(db, task_id, lease):
+                return False
+            db.execute("UPDATE tasks SET lease_until = ? WHERE task_id = ?", (self.clock() + self.lease_seconds, task_id))
+            return True
+
+    def report(self, task_id, lease, body):
+        status, rows = body.get("status"), body.get("rows", 0)
+        seconds, cost = body.get("seconds", 0), body.get("cost", 0)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v < 1e9 for v in (seconds, cost)):
+            raise ControlError("seconds and cost must be numbers")
+        mark, message = str(body.get("watermark") or ""), str(body.get("message") or "")
+        if status not in ("OK", "FAILED") or not isinstance(rows, int) or isinstance(rows, bool) or rows < 0:
+            raise ControlError("a report needs a status (OK or FAILED) and a row count")
+        if mark and not re.fullmatch(r"\d{4}-\d\d-\d\d([ T]\d\d:\d\d(:\d\d(\.\d{1,9})?)?( ?[+-]\d\d:?\d\d|Z)?)?", mark):
+            raise ControlError("the watermark must be a date or a time")
+        with self._tx() as db:
+            t = self._held(db, task_id, lease)
+            if not t:
+                return False
+            self._finish(db, t, status, rows, mark if status == "OK" else "", message[:300], seconds, cost)
+            return True
+
+    def runs(self, limit=50):
+        return self._all("SELECT run_id, MIN(created_at) AS created_at, COUNT(*) AS pipelines, SUM(status = 'OK') AS ok, SUM(status = 'FAILED') AS failed, "
+                         "SUM(status = 'SKIPPED') AS skipped, SUM(status IN ('WAITING','RUNNING')) AS open, ROUND(SUM(cost), 4) AS cost FROM tasks GROUP BY run_id ORDER BY MIN(rowid) DESC LIMIT ?", limit)
+
+    def run(self, run_id):
+        with self._tx() as db:
+            self._expire(db)
+        tasks = self._all("SELECT pipeline_id, version, connection, ord AS run_order, status, worker, since, rows, seconds, cost, watermark, message, started_at, ended_at "
+                          "FROM tasks WHERE run_id = ? ORDER BY ord, pipeline_id", run_id)
+        if not tasks:
+            return None
+        states = {t["status"] for t in tasks}
+        state = "RUNNING" if states & {"WAITING", "RUNNING"} else "FAILED" if "FAILED" in states else "OK"
+        return {"run_id": run_id, "status": state, "tasks": tasks}

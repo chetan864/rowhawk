@@ -1,0 +1,100 @@
+"""ELT: the raw data is already in the warehouse, so the work is SQL that runs there."""
+from .. import sqlgen
+
+
+class Warehouse:
+    def __init__(self, con, dialect):
+        self.con, self.dialect = con, dialect
+
+    def run(self, sql):
+        cur = self.con.cursor()
+        cur.execute(sql)
+        return cur
+
+    def one(self, sql):
+        return self.run(sql).fetchone()[0]
+
+    def newest(self, p):
+        value = self.one(sqlgen.newest_sql(p))
+        return str(value) if value is not None else None
+
+    def stage(self, p, since, until):
+        for sql in sqlgen.stage_sql(p, self.dialect, since, until):
+            self.run(sql)
+        return self.one(f"SELECT COUNT(*) FROM {sqlgen.stage_name(p, self.dialect)}")
+
+    def check(self, p, kind, value):
+        return self.one(sqlgen.check_sql(p, kind, value, sqlgen.stage_name(p, self.dialect)))
+
+    def load(self, p):
+        for sql in sqlgen.create_sql(p, self.dialect):
+            self.run(sql)
+        self.run("BEGIN")
+        try:
+            for sql in sqlgen.load_sql(p, self.dialect):
+                self.run(sql)
+            self.run("COMMIT")
+        except Exception:
+            self.run("ROLLBACK")
+            raise
+
+    def close(self):
+        self.con.close()
+
+
+class BigQuery(Warehouse):
+    """BigQuery has no open connection, so the transaction goes in one script. If a step fails, all of it is undone."""
+
+    def __init__(self, client):
+        self.con, self.dialect = client, "bigquery"
+
+    def run(self, sql):
+        return self.con.query(sql).result()
+
+    def one(self, sql):
+        return next(iter(self.run(sql)))[0]
+
+    def load(self, p):
+        for sql in sqlgen.create_sql(p, "bigquery"):
+            self.run(sql)
+        self.run(";\n".join(["BEGIN TRANSACTION", *sqlgen.load_sql(p, "bigquery"), "COMMIT TRANSACTION"]) + ";")
+        self.run(f"DROP TABLE IF EXISTS {sqlgen.stage_name(p, 'bigquery')}")
+
+
+class _Duck:
+    """DuckDB's own cursor() opens a second connection, which can't see temporary tables."""
+
+    def __init__(self, con):
+        self.con = con
+
+    def cursor(self):
+        return self.con
+
+    def close(self):
+        self.con.close()
+
+
+def _need(module, extra):
+    import importlib
+    try:
+        return importlib.import_module(module)
+    except ImportError:
+        raise SystemExit(f"This connection needs one more package. Run: pip install \"rowhawk[{extra}]\"") from None
+
+
+def connect(kind, s):
+    """s holds the settings, with every env: value already read from the environment."""
+    s = dict(s)
+    if kind == "duckdb":
+        return Warehouse(_Duck(_need("duckdb", "duckdb").connect(s["path"])), "duckdb")
+    if kind == "postgres":
+        return Warehouse(_need("psycopg", "postgres").connect(autocommit=True, **s), "postgres")
+    if kind == "redshift":
+        con = _need("redshift_connector", "redshift").connect(**s)
+        con.autocommit = True
+        return Warehouse(con, "redshift")
+    if kind == "snowflake":
+        return Warehouse(_need("snowflake.connector", "snowflake").connect(autocommit=True, **s), "snowflake")
+    if kind == "bigquery":
+        return BigQuery(_need("google.cloud.bigquery", "bigquery").Client(**s))
+    raise SystemExit(f"Unknown connection type: {kind}")
