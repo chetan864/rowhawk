@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 
+from .. import govern
 from ..spec import FIELDS, ControlError, check_set, is_active, parse_row
 
 LEASE_SECONDS = 120
@@ -29,6 +30,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS tasks (task_id TEXT PRIMARY KEY, run_id TEXT, pipeline_id TEXT, version INT, connection TEXT,
                 target TEXT, ord INT, fresh INT, fingerprint TEXT, status TEXT, lease TEXT, lease_until REAL, worker TEXT, since TEXT,
                 rows INT, watermark TEXT, message TEXT, seconds REAL DEFAULT 0, cost REAL DEFAULT 0, created_at TEXT, started_at TEXT, ended_at TEXT);
+            CREATE TABLE IF NOT EXISTS catalog (version INTEGER PRIMARY KEY, rows TEXT, changed_by TEXT, changed_at TEXT);
             CREATE TABLE IF NOT EXISTS budgets (connection TEXT PRIMARY KEY, monthly REAL, action TEXT, changed_by TEXT, changed_at TEXT);
             CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status);
             CREATE INDEX IF NOT EXISTS tasks_pipeline ON tasks (pipeline_id, fingerprint, status);
@@ -68,7 +70,10 @@ class Store:
             if len({r["pipeline_id"] for r in rows}) != len(rows):
                 raise ControlError("the same pipeline_id is sent twice")
             merged.update({r["pipeline_id"]: r for r in rows})
-            check_set(list(merged.values()))
+            stop = govern.blocked(check_set(list(merged.values())), self._catalog())
+            bad = next((r["pipeline_id"] for r in rows if r["pipeline_id"] in stop), None)
+            if bad:
+                raise ControlError(f"governance: pipeline '{bad}': {stop[bad]}")
             changed = []
             for r in rows:
                 old = table.get(r["pipeline_id"])
@@ -77,6 +82,41 @@ class Store:
                 db.execute("INSERT INTO pipelines VALUES (?,?,?,?,?)", (r["pipeline_id"], old["version"] + 1 if old else 1, json.dumps(r), who[:100], now()))
                 changed.append(r["pipeline_id"])
             return changed
+
+    # ---- governance
+    def _catalog(self):
+        r = self.db.execute("SELECT rows FROM catalog ORDER BY version DESC LIMIT 1").fetchone()
+        return govern.parse_catalog(json.loads(r[0])) if r else {}
+
+    def catalog(self):
+        with self.lock:
+            return list(self._catalog().values())
+
+    def save_catalog(self, rows, who):
+        """Replaces the whole catalog. Old versions are kept. Returns what now needs attention."""
+        rows = list(govern.parse_catalog(rows).values())
+        with self._tx() as db:
+            if rows != list(self._catalog().values()):
+                db.execute("INSERT INTO catalog (rows, changed_by, changed_at) VALUES (?,?,?)", (json.dumps(rows), who[:100], now()))
+        return self.governance()
+
+    def _active(self):
+        return check_set([p["row"] for p in self.pipelines()])
+
+    def governance(self):
+        with self.lock:
+            pipes, cat = self._active(), self._catalog()
+        return {"issues": [vars(i) for i in govern.check(pipes, cat)], "lineage": govern.lineage(pipes, cat), "labels": len(cat)}
+
+    def changes(self, limit=200):
+        got = [{"changed_at": r["changed_at"], "changed_by": r["changed_by"], "what": f"pipeline {r['id']}, version {r['version']}"} for r in self._all("SELECT * FROM pipelines")]
+        got += [{"changed_at": r["changed_at"], "changed_by": r["changed_by"], "what": f"catalog, version {r['version']}"} for r in self._all("SELECT * FROM catalog")]
+        got += [{"changed_at": r["changed_at"], "changed_by": r["changed_by"], "what": f"budget for {r['connection']}: {r['monthly']} ({r['action']})"} for r in self._all("SELECT * FROM budgets")]
+        return sorted(got, key=lambda c: c["changed_at"], reverse=True)[:limit]
+
+    def governance_report(self):
+        with self.lock:
+            return govern.report(self._active(), self._catalog(), self.changes())
 
     # ---- money
     def costs(self):
@@ -108,7 +148,7 @@ class Store:
         """Queue the active pipelines, or only the named ones. reload reads everything again from the start."""
         with self._tx() as db:
             table = {p["id"]: p for p in self.pipelines()}
-            pipes = check_set([p["row"] for p in table.values()])
+            every = pipes = check_set([p["row"] for p in table.values()])
             if only:
                 missing = sorted(set(only) - {p.id for p in pipes})
                 if missing:
@@ -118,11 +158,14 @@ class Store:
                 raise ControlError("there is no active pipeline to run")
             if reload and any(p.load == "append" for p in pipes):
                 raise ControlError("an append pipeline can't be reloaded, because its rows would be added twice: " + ", ".join(p.id for p in pipes if p.load == "append"))
-            run_id = secrets.token_hex(6)
+            run_id, stop = secrets.token_hex(6), govern.blocked(every, self._catalog())
             for p in pipes:
                 db.execute("INSERT INTO tasks (task_id, run_id, pipeline_id, version, connection, target, ord, fresh, fingerprint, status, created_at) "
                            "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (secrets.token_hex(8), run_id, p.id, table[p.id]["version"], p.connection, p.target.lower(),
                                                               p.order, int(reload), p.fingerprint, "WAITING", now()))
+            for t in db.execute("SELECT * FROM tasks WHERE run_id = ? ORDER BY ord", (run_id,)).fetchall():
+                if t["pipeline_id"] in stop and db.execute("SELECT status FROM tasks WHERE task_id = ?", (t["task_id"],)).fetchone()[0] == "WAITING":
+                    self._finish(db, t, "FAILED", 0, "", ("Governance: " + stop[t["pipeline_id"]])[:300])
             return run_id
 
     def _expire(self, db):

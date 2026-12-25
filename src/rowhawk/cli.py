@@ -49,13 +49,14 @@ def load_raw(folder, path):
 def cmd_init(a):
     out = pathlib.Path(a.folder)
     out.mkdir(parents=True, exist_ok=True)
-    for name in ("pipelines.csv", "worker.toml", "raw"):
+    for name in ("pipelines.csv", "worker.toml", "catalog.csv", "raw"):
         if (out / name).exists():
             raise SystemExit(f"{out / name} is already there, so nothing was changed. Use another folder")
     shutil.copy(SAMPLES / "pipelines.csv", out)
     shutil.copy(SAMPLES / "worker.toml", out)
+    shutil.copy(SAMPLES / "catalog.csv", out)
     shutil.copytree(SAMPLES / "raw", out / "raw")
-    print(f"Made {out}/pipelines.csv (your control table), worker.toml (your settings) and raw/ (sample data)")
+    print(f"Made {out}/pipelines.csv (your control table), worker.toml (your settings), catalog.csv (owners and labels) and raw/ (sample data)")
 
 
 def cmd_demo(a):
@@ -213,6 +214,40 @@ def cmd_budget(a):
     table(Client.from_env(a.url).call("PUT", "/v1/budgets", {"connection": a.connection, "monthly": a.monthly, "action": a.action, "changed_by": a.by})["costs"], COSTS)
 
 
+def show_issues(issues):
+    table([{"level": "STOPPED" if i["level"] == "block" else "check", **{k: i[k] for k in ("pipeline", "rule", "message")}} for i in issues], ["level", "pipeline", "rule", "message"]) \
+        if issues else print("Nothing needs attention")
+    return 1 if any(i["level"] == "block" for i in issues) else 0
+
+
+def cmd_govern(a):
+    from . import govern
+    if a.action == "import":
+        if not a.connection:
+            raise SystemExit("Add --connection, the name that your control table uses")
+        rows, skipped = govern.from_privacyhawk(pathlib.Path(a.files[0]).read_text(encoding="utf-8"), a.connection, a.schema)
+        with open(a.out or "catalog.csv", "x", encoding="utf-8", newline="") as f:
+            f.write(govern.write_csv(rows))
+        print(f"Wrote {len(rows)} labels to {a.out or 'catalog.csv'}. Read them, then add an owner for each table")
+        if skipped:
+            print(f"Left out {len(skipped)}: {', '.join(skipped[:5])}. If they have no schema in their name, add --schema")
+        return 0
+    if len(a.files) == 2:                                    # from files, without a control plane
+        pipes, cat = check_set(read_csv(a.files[0])), govern.parse_catalog(read_csv(a.files[1]))
+        issues, page = [vars(i) for i in govern.check(pipes, cat)], lambda: govern.report(pipes, cat)
+    elif not a.files or a.action == "push":
+        c = Client.from_env(a.url)
+        got = c.call("PUT", "/v1/catalog", {"rows": read_csv(a.files[0]), "changed_by": a.by}) if a.action == "push" and a.files else c.call("GET", "/v1/governance")
+        issues, page = got["issues"], lambda: c.call("GET", "/v1/governance/report")["html"]
+    else:
+        raise SystemExit("Give the control table and the catalog, or neither to ask the control plane")
+    if a.action == "report":
+        out = pathlib.Path(a.out or "governance.html")
+        out.write_text(page(), encoding="utf-8")
+        print(f"Wrote {out}")
+    return show_issues(issues)
+
+
 def cmd_token(a):
     print(secrets.token_urlsafe(32))
 
@@ -264,10 +299,16 @@ def main(argv=None):
     s.add_argument("connection")
     s.add_argument("monthly", type=float)
     s.add_argument("--action", choices=["warn", "block"], default="block")
+    s = add("govern", cmd_govern, "Data governance: owners, sensitivity labels, lineage and an audit report")
+    s.add_argument("action", choices=["check", "report", "push", "import"], help="import reads PrivacyHawk's data-map.csv")
+    s.add_argument("files", nargs="*", help="pipelines.csv catalog.csv, or nothing to ask the control plane")
+    s.add_argument("--out", "-o")
+    s.add_argument("--connection", help="for import")
+    s.add_argument("--schema", default="", help="for import: the schema of tables that have none in their name")
     add("token", cmd_token, "Make a random token")
-    for name in ("push", "trigger", "runs", "costs", "budget"):
+    for name in ("push", "trigger", "runs", "costs", "budget", "govern"):
         sub.choices[name].add_argument("--url", help="the control plane's address (or set ROWHAWK_URL)")
-    for name in ("push", "budget"):
+    for name in ("push", "budget", "govern"):
         sub.choices[name].add_argument("--by", default=os.environ.get("USER") or os.environ.get("USERNAME") or "cli", help="your name, for the change history")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.WARNING if a.cmd in ("demo", "run") else logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

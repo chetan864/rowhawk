@@ -8,6 +8,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .. import __version__
+from ..govern import FIELDS as CATALOG_FIELDS
 from ..spec import FIELDS, NAME, ControlError, parse_row
 from ..sqlgen import DIALECTS, preview
 
@@ -45,6 +46,13 @@ def _budget(s, a, b):
     return {"costs": s.costs()}
 
 
+def _catalog(s, a, b):
+    rows = b.get("rows")
+    if not isinstance(rows, list) or len(rows) > 50000:
+        raise Refused(400, "rows must be a list")
+    return s.save_catalog(rows, str(b.get("changed_by") or "api"))
+
+
 def _found(x, what):
     if not x:
         raise Refused(404, f"No such {what}")
@@ -69,6 +77,10 @@ ROUTES = [
     ("GET", "/v1/runs/{id}", "admin", "One run, with every pipeline in it", lambda s, a, b: _found(s.run(a[0]), "run")),
     ("GET", "/v1/costs", "admin", "This month's estimated cost of each connection, and its budget", lambda s, a, b: {"costs": s.costs()}),
     ("PUT", "/v1/budgets", "admin", "Set a monthly budget: {connection, monthly, action: warn or block}", _budget),
+    ("GET", "/v1/catalog", "admin", "Who owns each table, and how sensitive each column is", lambda s, a, b: {"rows": s.catalog()}),
+    ("PUT", "/v1/catalog", "admin", "Replace the catalog: {rows, changed_by}. Old versions are kept", _catalog),
+    ("GET", "/v1/governance", "admin", "What needs attention, and where every column comes from", lambda s, a, b: s.governance()),
+    ("GET", "/v1/governance/report", "admin", "The same as one HTML page for an auditor: {html}", lambda s, a, b: {"html": s.governance_report()}),
     ("POST", "/v1/worker/claim", "worker", "A data plane asks for work: {worker, connections}",
      lambda s, a, b: s.claim(str(b.get("worker") or "worker")[:100], _names(b.get("connections"), "connections"))),
     ("POST", "/v1/worker/waiting", "worker", "What could start now, without taking it: {connections}",
@@ -85,6 +97,7 @@ SENDS = {        # what each call needs, so that customers can generate a client
     "PUT /v1/pipelines": ({"rows": {"type": "array", "items": _row}, "changed_by": _text}, ["rows"]),
     "POST /v1/preview": ({"row": _row, "dialect": {"type": "string", "enum": list(DIALECTS)}}, ["row"]),
     "POST /v1/runs": ({"pipelines": _list, "reload": {"type": "boolean"}}, []),
+    "PUT /v1/catalog": ({"rows": {"type": "array", "items": {"type": "object", "properties": {f: _text for f in CATALOG_FIELDS}, "required": ["connection", "table"]}}, "changed_by": _text}, ["rows"]),
     "PUT /v1/budgets": ({"connection": _text, "monthly": {"type": "number"}, "action": {"type": "string", "enum": ["warn", "block"]}, "changed_by": _text}, ["connection", "monthly"]),
     "POST /v1/worker/claim": ({"worker": _text, "connections": _list}, ["connections"]),
     "POST /v1/worker/waiting": ({"connections": _list}, ["connections"]),

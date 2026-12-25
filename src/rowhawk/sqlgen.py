@@ -3,13 +3,13 @@ import datetime as dt
 
 import sqlglot
 
-from .spec import DELETED
+from .spec import DELETED, unmask
 
 DIALECTS = ("duckdb", "postgres", "redshift", "snowflake", "bigquery", "spark")
 
 
 def _x(text, dialect):
-    return sqlglot.parse_one(text).sql(dialect=dialect)
+    return unmask(sqlglot.parse_one(text)).sql(dialect=dialect)
 
 
 def start_point(p, since):

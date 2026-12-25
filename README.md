@@ -73,7 +73,7 @@ rowhawk trigger --wait
 | run_order | lower numbers run first | `1` |
 | active | `Y` or `N` | `Y` |
 
-Functions you can use: SUM, COUNT, AVG, MIN, MAX, COALESCE, UPPER, LOWER, TRIM, ROUND, ABS, CAST, CASE and CONCAT. Rows hold pieces of SQL, so anything else, such as a second statement, a subquery or a comment, is refused.
+Functions you can use: SUM, COUNT, AVG, MIN, MAX, COALESCE, UPPER, LOWER, TRIM, ROUND, ABS, CAST, CASE, CONCAT and MASK. Rows hold pieces of SQL, so anything else, such as a second statement, a subquery or a comment, is refused.
 
 ## Where it runs, and what has been tested
 
@@ -88,6 +88,31 @@ Functions you can use: SUM, COUNT, AVG, MIN, MAX, COALESCE, UPPER, LOWER, TRIM, 
 | ETL | EMR, Dataproc, Databricks, Azure Synapse | Same Spark engine, starter files in `deploy/`. Not run there yet |
 
 One row works inside one connection. To join Snowflake data with BigQuery data, bring both into one place first.
+
+## Data governance
+
+RowHawk already knows where every column comes from. Add a `catalog.csv` that says who owns each table and how sensitive each column is, and it can follow sensitive data from table to table.
+
+| connection | table | column | class | owner | purpose |
+|---|---|---|---|---|---|
+| warehouse | raw.customers | customer_name | confidential | | Personal name |
+| warehouse | mart.sales | | internal | Finance team | Daily sales report |
+
+The classes are public, internal, confidential and restricted. A row with no column labels the whole table.
+
+```
+rowhawk govern import data-map.csv --connection warehouse   # labels from a PrivacyHawk scan
+rowhawk govern check pipelines.csv catalog.csv              # what needs attention
+rowhawk govern report pipelines.csv catalog.csv             # one page for an auditor
+rowhawk govern push catalog.csv                             # the control plane now enforces it
+```
+
+- **It stops leaks before they run.** If a confidential column would reach a table labelled internal, the pipeline can't be saved. If the label came later, the pipeline is stopped at its next run. Other pipelines carry on.
+- **The label follows the data**, even through tables that nobody labelled.
+- **Mask in the row.** `MASK(c.customer_name)` writes `****`. `MASK(c.card, 4)` keeps the last 4 characters of values with 8 or more.
+- **It keeps the history.** Every version of the control table and the catalog is kept, with the name that was given and the time.
+
+What it doesn't do: it sees only the pipelines in the control table, not other jobs or manual queries. It doesn't control who can read a table; your warehouse's own permissions do that. Masking hides a value but isn't always enough to make a person unidentifiable. Changes are recorded under the name that the caller gives, and everyone with the admin token has the same rights. It is a working record, not proof of compliance.
 
 ## Connect it to your cloud, both ways
 

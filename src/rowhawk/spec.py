@@ -80,7 +80,22 @@ def _split(text, sep=";"):
     return [x.strip() for x in (text or "").split(sep) if x.strip()]
 
 
-def _expression(text, where, aliases):
+def is_mask(node):
+    return isinstance(node, exp.Anonymous) and node.name.upper() == "MASK"
+
+
+def unmask(tree):
+    """MASK(x) becomes **** and MASK(x, 4) keeps the last 4 characters of a value with 8 or more."""
+    def swap(node):
+        if not is_mask(node):
+            return node
+        x = node.expressions[0].sql()
+        long = f"WHEN LENGTH(CAST({x} AS VARCHAR)) >= 8 THEN CONCAT('****', RIGHT(CAST({x} AS VARCHAR), 4)) " if len(node.expressions) > 1 else ""
+        return sqlglot.parse_one(f"CASE WHEN {x} IS NULL THEN NULL {long}ELSE '****' END")
+    return tree.transform(swap)
+
+
+def _expression(text, where, aliases, masks=False):
     if ";" in text or "--" in text or "/*" in text or "#" in text or "`" in text or '"' in text or "\\" in text:
         raise ControlError(f"{where}: comments, ';', '#', backslashes, backticks and double quotes are not allowed: {text}")
     try:
@@ -94,6 +109,12 @@ def _expression(text, where, aliases):
         if isinstance(node, (exp.Query, exp.DDL, exp.DML, exp.Command, exp.Drop, exp.Table, exp.Star)) \
                 and not (isinstance(node, exp.Star) and isinstance(node.parent, exp.Count)):
             raise ControlError(f"{where}: queries, commands and * are not allowed: {text}")
+        if masks and is_mask(node):
+            a = node.expressions
+            top = node.parent is None or (isinstance(node.parent, exp.Alias) and node.parent.parent is None)
+            if not (top and len(a) in (1, 2) and isinstance(a[0], exp.Column) and (len(a) == 1 or a[1].sql() == "4")):
+                raise ControlError(f"{where}: write MASK(o.card) or MASK(o.card, 4), on its own: {text}")
+            continue
         if isinstance(node, exp.Func) and not isinstance(node, FUNCTIONS):
             raise ControlError(f"{where}: this function is not on the allowed list: {node.sql()}")
         if isinstance(node, exp.Column) and (node.table not in aliases or node.args.get("db")):
@@ -160,7 +181,7 @@ def parse_row(raw):
     where = _expression(row["filter_condition"], at("filter_condition"), sources).sql() if row["filter_condition"] else ""
     columns, aggregates = [], False
     for item in _split(row["select_columns"]):
-        tree = _expression(item, at("select_columns"), sources)
+        tree = _expression(item, at("select_columns"), sources, masks=True)
         name = tree.alias_or_name
         if not NAME.match(name or "") or name.lower() == DELETED:
             raise ControlError(f"{at('select_columns')}: give this a simple name with AS: {item}")
@@ -179,6 +200,8 @@ def parse_row(raw):
     keys = tuple(_split(row["merge_keys"]))
     if (load == "merge") != bool(keys) or not set(keys) <= set(names):
         raise ControlError(f"{at('merge_keys')}: a merge needs keys that are in select_columns; other loads leave this empty")
+    if any(n in keys and is_mask(sqlglot.parse_one(x)) for x, n in columns):
+        raise ControlError(f"{at('merge_keys')}: a masked column can't be a key, because different rows would look the same")
     mark = row["watermark_column"]
     if mark:
         tree = _expression(mark, at("watermark_column"), sources)

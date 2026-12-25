@@ -1,0 +1,8 @@
+connection,table,column,class,owner,purpose
+warehouse,raw.customers,,internal,Sales team,To deliver orders
+warehouse,raw.customers,customer_name,confidential,,Personal name
+warehouse,raw.orders,,internal,Sales team,To deliver orders
+warehouse,raw.products,,public,Product team,Price list
+warehouse,mart.customers,,confidential,Sales team,To contact customers
+warehouse,mart.sales,,internal,Finance team,Daily sales report
+warehouse,mart.sales_by_city,,internal,Finance team,City totals

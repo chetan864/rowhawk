@@ -69,3 +69,13 @@ def test_a_database_error_keeps_the_data_out_of_the_control_plane(lab):
 def test_cost_is_counted(lab):
     lab.run()
     assert lab.task["cost"] == round(lab.task["seconds"], 6) and lab.store.costs()[0]["state"] == "no budget"
+
+
+def test_masks_look_the_same_everywhere(lab):
+    lab.raw["customers"][0]["customer_name"] = "4111222233334444"
+    lab.raw["customers"][2]["customer_name"] = ""
+    lab.write_raw()
+    assert lab.run(select_columns="o.order_id; MASK(c.customer_name, 4) AS customer; MASK(c.customer_name) AS amount; o.updated_at", delete_condition=""), lab.task
+    rows = lab.rows("SELECT order_id, customer, amount FROM {} ORDER BY 1")
+    assert rows[:2] == [(101, "****4444", "****"), (102, "****", "****")]
+    assert rows[2][1:] in ((None, None), ("****", "****"))        # an empty text is not a NULL in every engine

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.0
+Data governance: owners and sensitivity labels, column lineage, a stop for sensitive data that goes to a less protected table, MASK() in select_columns, an audit report, and labels from PrivacyHawk's scan.
+
 ## 0.2.0
 Connect both ways. `rowhawk launcher` starts the customer's own cloud jobs (AWS Glue, Google Dataproc, Databricks, Azure Data Factory, or any HTTPS address) when work is waiting. Signed messages tell other systems when a run finishes. The API description now lists every field.
 
