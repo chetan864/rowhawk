@@ -96,7 +96,7 @@ def lineage(pipes, cat):
     for p in pipes:
         for name, sources, how in column_sources(p):
             top = max((c for c in (cls(p.connection, t, c) for t, c in sources) if c), key=RANK.get, default="")
-            carries = "internal" if how in ("masked", "counted") and top in ("confidential", "restricted") else "confidential" if how == "last 4" and top == "restricted" else top
+            carries = ("public" if top else "") if how == "masked" else "internal" if how == "counted" and top in ("confidential", "restricted") else "confidential" if how == "last 4" and top == "restricted" else top
             known[(p.connection, p.target.lower(), name.lower())] = carries
             out.append({"pipeline": p.id, "connection": p.connection, "target": p.target, "column": name, "sources": [f"{t}.{c}" for t, c in sources],
                         "how": how, "source_class": top, "carries": carries, "target_class": label(cat, p.connection, p.target, name)})
@@ -111,7 +111,7 @@ def check(pipes, cat):
     for x in lineage(pipes, cat):
         where = f"{x['target']}.{x['column']}"
         if x["carries"] and x["target_class"] and RANK[x["carries"]] > RANK[x["target_class"]]:
-            issues.append(Issue(BLOCK, "sensitive data in a less protected table", x["pipeline"],
+            issues.append(Issue(BLOCK, "data in a less protected table", x["pipeline"],
                                 f"{where} is labelled {x['target_class']}, but it gets {x['carries']} data from {', '.join(x['sources'])}. Mask it with MASK(...), leave it out, or label the target {x['carries']}"))
         elif not x["target_class"] and x["carries"] in ("confidential", "restricted"):
             issues.append(Issue(WARN, "sensitive data in a table with no label", x["pipeline"], f"{where} gets {x['carries']} data from {', '.join(x['sources'])}. Label it in the catalog"))
@@ -174,12 +174,12 @@ def report(pipes, cat, changes=(), when=None):
             return f"<p>{none}</p>"
         return '<div class="t"><table><thead><tr>' + "".join(f"<th>{h}</th>" for h in head) + "</tr></thead><tbody>" + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows) + "</tbody></table></div>"
     sens = [x for x in lines if x["source_class"] in ("confidential", "restricted")]
-    verdict = f"{len(stop)} sensitive columns go where they should not. Those pipelines are stopped." if stop else "No sensitive column goes to a table with a lower label." if cat else "There is no catalog yet, so nothing could be checked."
+    verdict = f"{len(stop)} column{'s go' if len(stop) > 1 else ' goes'} to a table with a lower label. Those pipelines are stopped." if stop else "No column goes to a table with a lower label." if cat else "There is no catalog yet, so nothing could be checked."
     when = when or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>Data governance report</title><style>:root{{color-scheme:light dark;--bg:light-dark(#fbfcfd,#11151d);--ink:light-dark(#1b2230,#e9edf4);--mid:light-dark(#505c70,#a5b0c2);--line:light-dark(#d9dfe8,#2f3848)}}
 body{{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}}main{{max-width:1100px;margin:auto;padding:36px 20px 60px}}h1{{margin:0 0 6px;font-size:32px;letter-spacing:-.02em}}h2{{margin:36px 0 8px;font-size:22px}}p{{max-width:75ch;margin:0 0 10px}}.m{{color:var(--mid)}}
-.v{{font-size:20px;border:2px solid;border-radius:10px;padding:14px 18px;margin:18px 0;max-width:none}}.v.bad{{color:light-dark(#a3231b,#ff9d94)}}.v.ok{{color:light-dark(#1a6b43,#79d6a4)}}.t{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;min-width:680px}}th,td{{text-align:left;padding:8px 12px 8px 0;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}}th{{color:var(--mid);font-size:14px}}
+.v{{font-size:20px;border:2px solid;border-radius:10px;padding:14px 18px;margin:18px 0;max-width:none}}.v.bad{{color:light-dark(#a3231b,#ff9d94)}}.v.ok{{color:light-dark(#1a6b43,#79d6a4)}}.t{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;min-width:680px}}th,td{{text-align:left;padding:8px 12px 8px 0;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:break-word}}td:first-child{{min-width:84px}}th{{color:var(--mid);font-size:14px}}
 .c{{display:inline-block;padding:1px 9px;border-radius:99px;border:1px solid;font-size:14px;white-space:nowrap}}.restricted{{color:light-dark(#a3231b,#ff9d94)}}.confidential{{color:light-dark(#8a4b00,#f2bd6b)}}.internal{{color:light-dark(#3b4fa0,#a9b8ff)}}.public,.none{{color:var(--mid)}}@media print{{main{{padding:0}}}}</style></head><body><main>
 <h1>Data governance report</h1><p class="m">Made by RowHawk on {e(when)}. It holds names and labels, not data.</p><p class="v {'bad' if stop or not cat else 'ok'}">{e(verdict)}</p>
 <h2>What needs attention</h2>{tbl(["Level", "Pipeline", "What", "Details"], [("<b>Stopped</b>" if i.level == BLOCK else "Check", e(i.pipeline), e(i.rule), e(i.message)) for i in sorted(issues, key=lambda i: i.level)], "Nothing.")}

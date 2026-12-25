@@ -24,7 +24,7 @@ def issues(rows, cat):
 
 
 def test_sensitive_data_may_not_reach_a_lower_table():
-    assert issues([ROW], CAT) == [("block", "sales", "sensitive data in a less protected table")]
+    assert issues([ROW], CAT) == [("block", "sales", "data in a less protected table")]
     assert issues([SAFE], CAT) == []
     assert issues([ROW], CAT[:-1] + [L("mart.sales", cls="restricted", owner="Finance")]) == []
     assert issues([ROW], CAT[:-1] + [L("mart.sales", cls="internal", owner="Finance"), L("mart.sales", "customer", "restricted")]) == []
@@ -36,11 +36,11 @@ def test_the_label_follows_the_data_from_table_to_table():
               "delete_condition": "", "target": "mart.public_list", "run_order": "2"}
     cat = [r for r in CAT if r["table"] != "mart.sales"] + [L("mart.public_list", cls="public", owner="x")]
     found = issues([ROW, second], cat)
-    assert ("block", "b", "sensitive data in a less protected table") in found and ("warn", "sales", "sensitive data in a table with no label") in found
+    assert ("block", "b", "data in a less protected table") in found and ("warn", "sales", "sensitive data in a table with no label") in found
     assert not [i for i in issues([SAFE, second], cat[:-1] + [L("mart.public_list", cls="internal", owner="x")]) if i[0] == "block"]
 
 
-@pytest.mark.parametrize("expr,how,carries", [("c.customer_name", "copied", "restricted"), ("UPPER(c.customer_name)", "changed", "restricted"), ("MASK(c.customer_name)", "masked", "internal"),
+@pytest.mark.parametrize("expr,how,carries", [("c.customer_name", "copied", "restricted"), ("UPPER(c.customer_name)", "changed", "restricted"), ("MASK(c.customer_name)", "masked", "public"),
                                               ("MASK(c.customer_name, 4)", "last 4", "confidential"), ("CONCAT('x', c.customer_name)", "changed", "restricted"),
                                               ("CASE WHEN c.customer_name = 'Asha' THEN 1 ELSE 0 END", "changed", "restricted")])
 def test_how_a_column_is_shown(expr, how, carries):
