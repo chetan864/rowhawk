@@ -11,6 +11,7 @@ import time
 import tomllib
 
 from ..spec import parse_row
+from . import secret
 from .engine import LostTask, Result, describe, run_pipeline
 
 log = logging.getLogger("rowhawk.data")
@@ -54,8 +55,10 @@ def load_config(text):
             if problem:
                 raise ConfigError(f"[connections.{name}] kms_key: {problem}")
         for k, v in c.items():
-            if SECRET.search(k) and not str(v).startswith("env:"):
-                raise ConfigError(f"[connections.{name}] {k}: don't write secrets in this file. Use {k} = \"env:MY_VARIABLE\"")
+            if SECRET.search(k) and not secret.is_place(v):
+                raise ConfigError(f"[connections.{name}] {k}: don't write secrets in this file. Use {k} = \"env:MY_VARIABLE\", \"file:/a/file\" or \"vault:PATH#FIELD\"")
+            if secret.problem(v):
+                raise ConfigError(f"[connections.{name}] {k}: {secret.problem(v)}")
     return cfg
 
 
@@ -74,15 +77,14 @@ def check_key(c):
 
 
 def settings(c):
-    out = {}
+    out, seen = {}, {}
     for k, v in c.items():
         if k in ("type", "price_per_hour", "launch"):
             continue
-        if isinstance(v, str) and v.startswith("env:"):
-            if not os.environ.get(v[4:]):
-                raise ConfigError(f"The environment variable {v[4:]} is not set")
-            v = os.environ[v[4:]]
-        out[k] = v
+        try:
+            out[k] = secret.read(v, seen) if isinstance(v, str) and secret.is_place(v) else v
+        except secret.SecretError as e:
+            raise ConfigError(str(e)) from None
     return out
 
 

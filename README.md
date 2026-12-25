@@ -122,6 +122,31 @@ Functions you can use: SUM, COUNT, AVG, MIN, MAX, COALESCE, UPPER, LOWER, TRIM, 
 
 One row works inside one connection. To join Snowflake data with BigQuery data, bring both into one place first.
 
+## Your keys and passwords
+
+**Encryption with your own key.** Add `kms_key` to a connection in the data plane's settings:
+
+| Where | What RowHawk does |
+|---|---|
+| BigQuery | Every table it makes uses your Cloud KMS key, and so do its working tables and the answers it reads |
+| Spark on Amazon S3, also Glue and EMR | Every file is written with SSE-KMS and your key |
+| Spark on Google Cloud Storage | Set the key as the bucket's default key. RowHawk checks that the new files have it |
+| Snowflake, Redshift, Postgres, Azure storage | These take your key for the whole account, cluster, server or storage account. Set it there |
+
+RowHawk looks at the result, and stops the load if the key isn't on it. It needs only the key's name. Glue's own temporary files need a Glue security configuration, and the control plane's file belongs on a disk that is encrypted with your key.
+
+When AWS KMS or Cloud KMS rotates a key, its name stays the same, so nothing changes here. New data uses the new version, and old data stays readable for as long as you keep the old one.
+
+**Passwords.** Settings name a place, never the password:
+
+    password = "env:DB_PASSWORD"                              # an environment variable
+    password = "file:/run/secrets/db_password"                # kept up to date by Vault Agent, Kubernetes or your cloud
+    password = "vault:secret/data/warehouse#password"         # HashiCorp Vault itself: set VAULT_ADDR and VAULT_TOKEN_FILE
+
+Files and Vault are read again for each pipeline, so a new password works from the next pipeline on, without a restart. Vault's short-lived logins (`vault:database/creds/etl#username` and `#password`) work too; give them a life longer than your longest pipeline.
+
+**RowHawk's own tokens.** To change one without stopping work, start the control plane with the new value in `ROWHAWK_WORKER_TOKEN` and the old one in `ROWHAWK_WORKER_TOKEN_OLD`. Move your data planes to the new one, then take the old one out. `ADMIN` and `AGENT` work the same way.
+
 ## Data governance
 
 RowHawk already knows where every column comes from. Add a `catalog.csv` that says who owns each table and how sensitive each column is, and it can follow sensitive data from table to table.

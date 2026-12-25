@@ -173,7 +173,10 @@ def cmd_serve(a):
     store = Store(a.db)
     extensions = [e for e in (plugins.ask(p, "control", store, env) for p in plugins.load()) if e]
     srv = make_server(store, env("ADMIN_TOKEN"), env("WORKER_TOKEN"), a.host, a.port, agent=env("AGENT_TOKEN"), agent_may_run=env("AGENT_MAY_RUN").lower() == "yes",
-                      slack_secret=env("SLACK_SIGNING_SECRET"), slack_users=[u.strip() for u in env("SLACK_USERS").split(",") if u.strip()], alerts=alerts, extensions=extensions)
+                      slack_secret=env("SLACK_SIGNING_SECRET"), slack_users=[u.strip() for u in env("SLACK_USERS").split(",") if u.strip()], alerts=alerts, extensions=extensions,
+                      old={r: env(f"{r.upper()}_TOKEN_OLD") for r in ("admin", "worker", "agent")})
+    if any(env(f"{r}_TOKEN_OLD") for r in ("ADMIN", "WORKER", "AGENT")):
+        print("An old token still works too. When everything uses the new one, take ROWHAWK_..._TOKEN_OLD out and start again")
     if os.environ.get("ROWHAWK_WEBHOOK_URL"):
         from .control.webhook import start
         start(srv.store, os.environ["ROWHAWK_WEBHOOK_URL"], env("WEBHOOK_SECRET"))

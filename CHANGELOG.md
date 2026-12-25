@@ -9,6 +9,8 @@ New: your own encryption key. Set `kms_key` on a connection in the data plane's 
 - RowHawk looks at the result. A table or file without the key stops the load with the reason.
 - Snowflake, Redshift, Postgres and Azure take your key for the whole account, cluster, server or storage account. RowHawk says so if you set it in the wrong place.
 
+New: passwords from HashiCorp Vault (`vault:PATH#FIELD`) or from a file (`file:/path`). They are read again for each pipeline, so a changed password needs no restart. The old and the new control plane token can work side by side while you change them.
+
 A wrong setting of an add-on now stops the control plane's start, with the reason.
 
 ## 0.6.0

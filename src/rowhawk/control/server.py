@@ -141,7 +141,7 @@ def openapi(routes=ROUTES, sends=SENDS):
             "components": {"securitySchemes": {r: {"type": "http", "scheme": "bearer"} for r in ("admin", "worker", "agent")}}}
 
 
-def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, agent="", agent_may_run=False, slack_secret="", slack_users=(), alerts=None, extensions=()):
+def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, agent="", agent_may_run=False, slack_secret="", slack_users=(), alerts=None, extensions=(), old=None):
     if len(admin or "") < 24 or len(worker or "") < 24 or admin == worker:
         raise SystemExit("Set ROWHAWK_ADMIN_TOKEN and ROWHAWK_WORKER_TOKEN to two different values of 24 or more characters. 'rowhawk token' makes one")
     tokens = {"admin": admin.encode(), "worker": worker.encode()}
@@ -149,6 +149,12 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
         if len(agent) < 24 or agent in (admin, worker):
             raise SystemExit("ROWHAWK_AGENT_TOKEN must be 24 or more characters, and different from the other two")
         tokens["agent"] = agent.encode()
+    tokens = list(tokens.items())
+    for role, t in (old or {}).items():                      # during a change, the old one and the new one both work
+        if t:
+            if role not in dict(tokens) or len(t) < 24 or t.encode() in dict((v, r) for r, v in tokens):
+                raise SystemExit(f"ROWHAWK_{role.upper()}_TOKEN_OLD must be 24 or more characters, and different from every other token")
+            tokens.append((role, t.encode()))
     if slack_secret and not slack_users:
         raise SystemExit("Set ROWHAWK_SLACK_USERS to the Slack member IDs that may use RowHawk, for example U012AB3CD,U045EF6GH")
     once = connect.Once()
@@ -185,7 +191,7 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
                     raise Refused(409, "This request was already answered")
                 return {"response_type": "ephemeral", "text": connect.slack_answer(store, raw, set(slack_users), store.agent_limit)}
             given = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip().encode()
-            roles = [r for r, t in tokens.items() if hmac.compare_digest(given, t)]
+            roles = [r for r, t in tokens if hmac.compare_digest(given, t)]
             person = None if roles or not given else next((p for p in (e.sign_in(given.decode(errors="replace")) for e in extensions if e.sign_in) if p), None)
             if not roles and not person:
                 raise Refused(401, "Wrong or missing token")

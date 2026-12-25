@@ -6,12 +6,13 @@ reports back and stops.
 """
 import json
 import logging
-import os
 import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from . import secret
 
 log = logging.getLogger("rowhawk.launch")
 NEEDS = {"aws-glue": ("job",), "gcp-dataproc": ("project", "region", "main_file"), "databricks": ("host", "job_id", "token"),
@@ -34,8 +35,8 @@ def check_launch(c):
     extra = sorted(set(c) - set(NEEDS[kind]) - set(MAY[kind]) - {"type"})
     if missing or extra:
         return ("add: " + ", ".join(missing) if missing else "") + ("; " if missing and extra else "") + ("not known: " + ", ".join(extra) if extra else "")
-    if "token" in c and not str(c["token"]).startswith("env:"):
-        return 'token: don\'t write secrets in this file. Use token = "env:MY_VARIABLE"'
+    if "token" in c and (not secret.is_place(c["token"]) or secret.problem(c["token"])):
+        return 'token: don\'t write secrets in this file. Use token = "env:MY_VARIABLE", "file:/a/file" or "vault:PATH#FIELD"'
     where = c.get("url") or c.get("host")
     if where:
         u = urllib.parse.urlparse(where)
@@ -45,10 +46,7 @@ def check_launch(c):
 
 
 def _token(c):
-    name = c["token"][4:]
-    if not os.environ.get(name):
-        raise ValueError(f"The environment variable {name} is not set")
-    return os.environ[name]
+    return secret.read(c["token"])
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
