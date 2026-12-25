@@ -35,7 +35,7 @@ Kiran's team copies a Glue job every time someone needs a new table. Today he ad
 ```
 
 - The control plane never connects to the data plane, and never sees rows or passwords. The data plane calls out; no door is opened into your network.
-- The data plane sends back a status, a row count, the time taken, an estimated cost, the newest timestamp and a short message. If an add-on such as RowHawk Pro asks for it, the names and types of the source columns too, but never a value. The full database error stays in its own log, because errors often quote data.
+- The data plane sends back a status, a row count, the time taken, an estimated cost, the newest timestamp, a short message, and the [trace](#when-something-goes-wrong-the-trace): the SQL it ran, with the time of each step. If an add-on such as RowHawk Pro asks for it, the names and types of the source columns too, but never a value. The full database error stays in its own log, because errors often quote data.
 - The data plane has the last word. It checks each row again, and its settings say which tables it may read and write.
 - If the control plane can't be reached just before a load, nothing is loaded.
 
