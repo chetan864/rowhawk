@@ -10,6 +10,7 @@ from contextlib import contextmanager
 
 from .. import govern
 from ..spec import FIELDS, MOMENT, ControlError, check_set, is_active, parse_all, parse_row
+from ..trace import clean
 
 LEASE_SECONDS = 120
 log = logging.getLogger("rowhawk.control")
@@ -35,6 +36,7 @@ class Store:
                 rows INT, watermark TEXT, message TEXT, seconds REAL DEFAULT 0, cost REAL DEFAULT 0, created_at TEXT, started_at TEXT, ended_at TEXT);
             CREATE TABLE IF NOT EXISTS catalog (version INTEGER PRIMARY KEY, rows TEXT, changed_by TEXT, changed_at TEXT);
             CREATE TABLE IF NOT EXISTS budgets (connection TEXT PRIMARY KEY, monthly REAL, action TEXT, changed_by TEXT, changed_at TEXT);
+            CREATE TABLE IF NOT EXISTS traces (task_id TEXT PRIMARY KEY, pipeline_id TEXT, trace TEXT);
             CREATE TABLE IF NOT EXISTS starts (key TEXT PRIMARY KEY, run_id TEXT, at TEXT);
             CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status);
             CREATE INDEX IF NOT EXISTS tasks_pipeline ON tasks (pipeline_id, fingerprint, status);
@@ -309,11 +311,15 @@ class Store:
         if not isinstance(sources, dict) or len(sources) > 1000 or not all(isinstance(t, dict) and len(t) <= 5000 and all(isinstance(v, str) for v in t.values()) for t in sources.values()):
             raise ControlError("sources must be {table: {column: type}}")
         sources = {t[:200]: {c[:200]: v[:100] for c, v in cols.items()} for t, cols in sources.items()}
+        trace = clean(body.get("trace"))
         with self._tx() as db:
             t = self._held(db, task_id, lease)
             if not t:
                 return False
             self._finish(db, t, status, rows, mark if status == "OK" else "", message[:300], seconds, cost)
+            if trace:                                        # the last 100 of each pipeline are kept
+                db.execute("INSERT OR REPLACE INTO traces VALUES (?,?,?)", (task_id, t["pipeline_id"], json.dumps(trace)))
+                db.execute("DELETE FROM traces WHERE pipeline_id = ? AND rowid NOT IN (SELECT rowid FROM traces WHERE pipeline_id = ? ORDER BY rowid DESC LIMIT 100)", (t["pipeline_id"], t["pipeline_id"]))
         result = {"pipeline_id": t["pipeline_id"], "connection": t["connection"], "fingerprint": t["fingerprint"], "status": status, "rows": rows, "message": message[:300], "sources": sources}
         for watcher in self.watchers:
             try:
@@ -339,6 +345,12 @@ class Store:
         states = {t["status"] for t in tasks}
         state = "RUNNING" if states & {"WAITING", "RUNNING"} else "FAILED" if "FAILED" in states else "OK"
         return {"run_id": run_id, "status": state, "tasks": tasks}
+
+    def trace(self, run_id):
+        """Every statement that each pipeline of a run sent, what it read and what it wrote."""
+        got = self._all("SELECT t.pipeline_id, t.connection, t.status, t.rows, t.seconds, t.message, t.worker, t.started_at, t.ended_at, x.trace FROM tasks t LEFT JOIN traces x ON x.task_id = t.task_id "
+                        "WHERE t.run_id = ? ORDER BY t.ord, t.pipeline_id", run_id)
+        return {"run_id": run_id, "tasks": [{**{k: v for k, v in g.items() if k != "trace"}, "trace": json.loads(g["trace"]) if g["trace"] else None} for g in got]} if got else None
 
     # ---- telling other systems
     def finished_unsent(self):

@@ -147,6 +147,21 @@ Files and Vault are read again for each pipeline, so a new password works from t
 
 **RowHawk's own tokens.** To change one without stopping work, start the control plane with the new value in `ROWHAWK_WORKER_TOKEN` and the old one in `ROWHAWK_WORKER_TOKEN_OLD`. Move your data planes to the new one, then take the old one out. `ADMIN` and `AGENT` work the same way.
 
+## When something goes wrong: the trace
+
+`rowhawk trace` shows the last run, query by query. Add a run id to see an older one, and `-p sales` for one pipeline.
+
+    sales: FAILED, 0 rows, 2.1 s. Quality check failed, target not changed: min_rows:1
+      read   raw.orders, updated_at from 2026-12-24 02:00:11
+      read   raw.customers
+      target mart.sales
+      1. read, 1.204 s, OK, snowflake id 01b2c3d4-0000-...
+           CREATE OR REPLACE TEMPORARY TABLE ...
+
+You see the exact SQL, the time of each step, which step failed, and the warehouse's own id for the query, so you can open it in the Snowflake or BigQuery console. On Spark you get the application id. The same is at `GET /v1/runs/{id}/trace`. The control plane keeps the last 100 traces of each pipeline.
+
+A trace holds no rows and no error text, because an error can quote your data. The full message is in the data plane's own log. To send no traces, write `trace = false` at the top of the data plane's settings.
+
 ## Data governance
 
 RowHawk already knows where every column comes from. Add a `catalog.csv` that says who owns each table and how sensitive each column is, and it can follow sensitive data from table to table.

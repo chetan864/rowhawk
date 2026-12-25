@@ -4,7 +4,6 @@ What it sends back: status, row count, time, estimated cost, the newest timestam
 """
 import fnmatch
 import logging
-import os
 import re
 import threading
 import time
@@ -137,7 +136,7 @@ class Worker:
             if lost.is_set():
                 raise LostTask("The control plane gave this task up, so nothing was loaded")
 
-        engine, sources, began = None, None, time.monotonic()
+        engine, sources, p, began = None, None, None, time.monotonic()
         threading.Thread(target=beats, daemon=True).start()
         try:
             p = parse_row(task["row"])                       # never trust a row just because it came from the control plane
@@ -146,6 +145,8 @@ class Worker:
                 result = Result("FAILED", message=refused, detail=refused)
             else:
                 engine = self.engine(p.connection)
+                if getattr(engine, "trace", None):
+                    engine.trace.step = "source columns"
                 sources = describe(p, engine) if task.get("describe") else None      # first, so a load that breaks still says what changed
                 result = run_pipeline(p, engine, task.get("since"), before_load)
         except (Exception, SystemExit) as e:
@@ -162,18 +163,19 @@ class Worker:
         result.cost = round(result.seconds / 3600 * price, 6)
         log.log(logging.INFO if result.status == "OK" else logging.ERROR, "%s %s rows=%s %s", task["pipeline_id"], result.status, result.rows, result.detail)
         if result.status != "LOST":
-            self._report(task, result, sources)
+            self._report(task, result, sources, engine.trace.report(p) if getattr(engine, "trace", None) and self.cfg.get("trace", True) is not False else None)
         return result
 
-    def _report(self, task, r, sources=None):
-        body = {"status": r.status, "rows": r.rows, "watermark": r.watermark, "message": r.message, "seconds": r.seconds, "cost": r.cost, **({"sources": sources} if sources else {})}
+    def _report(self, task, r, sources=None, trace=None):
+        body = {"status": r.status, "rows": r.rows, "watermark": r.watermark, "message": r.message, "seconds": r.seconds, "cost": r.cost, **({"sources": sources} if sources else {}), **({"trace": trace} if trace else {})}
         for wait in (1, 4, 15, None):
             try:
                 if not self.client.report(task["task_id"], task["lease"], body):
                     log.error("%s: the control plane did not accept the result. The next run reads the same rows again", task["pipeline_id"])
                 return
             except Exception as e:
-                body.pop("sources", None)                    # the result matters most: a report that is refused would load the rows twice
+                body.pop("sources", None)
+                body.pop("trace", None)                      # the result matters most: a report that is refused would load the rows twice
                 if wait is None:
                     log.error("%s: could not report the result: %s", task["pipeline_id"], e)
                 else:

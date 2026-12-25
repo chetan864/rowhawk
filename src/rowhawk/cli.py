@@ -249,6 +249,33 @@ def cmd_runs(a):
         table(c.call("GET", "/v1/runs")["runs"], ["run_id", "created_at", "pipelines", "ok", "failed", "skipped", "open", "cost"])
 
 
+def cmd_trace(a):
+    c = Client.from_env(a.url)
+    runs = [] if a.run_id else c.call("GET", "/v1/runs")["runs"]
+    if not a.run_id and not runs:
+        raise SystemExit("Nothing has run yet")
+    got = c.call("GET", f"/v1/runs/{a.run_id or runs[0]['run_id']}/trace")
+    print(f"Run {got['run_id']}")
+    for t in got["tasks"]:
+        if a.pipeline and t["pipeline_id"] != a.pipeline:
+            continue
+        print(f"\n{t['pipeline_id']}: {t['status']}, {t['rows'] or 0} rows, {t['seconds'] or 0} s. {t['message'] or ''}".rstrip())
+        x = t["trace"]
+        if not x:
+            print("  No queries were recorded: it hasn't finished, it didn't start, the data plane is older than 0.7, or its settings say trace = false")
+            continue
+        for r in x["reads"]:
+            print(f"  read   {r['table']}" + (f", {r['by']} from {r['from'] or 'the beginning'}" + (f" to {r['to']}" if r["to"] else "") if r["by"] else ""))
+        print(f"  wrote  {x['writes']} ({x['load']})" if t["status"] == "OK" else f"  target {x['writes']}")
+        for i, s in enumerate(x["steps"], 1):
+            print(f"  {i}. {s['step']}, {s['seconds']} s, {'OK' if s['ok'] else 'FAILED: ' + (s['error'] or 'error')}" + (f", {x['engine']} id {s['id']}" if s["id"] else ""))
+            print("\n".join("       " + line for line in s["sql"].splitlines()))
+        if x["app"]:
+            print(f"  Spark application {x['app']}")
+        if x["left_out"]:
+            print(f"  {x['left_out']} more statements are not shown")
+
+
 COSTS = ["connection", "month", "cost", "budget", "action", "state", "seconds", "rows"]
 
 
@@ -351,6 +378,9 @@ def main(argv=None):
     s.add_argument("--wait", action="store_true")
     s.add_argument("--timeout", type=int, default=120, help="minutes to wait")
     add("runs", cmd_runs, "List runs, or show one").add_argument("run_id", nargs="?")
+    s = add("trace", cmd_trace, "Show every query of a run, and what it read and wrote")
+    s.add_argument("run_id", nargs="?", help="default: the last run")
+    s.add_argument("--pipeline", "-p")
     add("costs", cmd_costs, "This month's estimated cost, and the budgets")
     s = add("budget", cmd_budget, "Set a monthly budget for a connection")
     s.add_argument("connection")
@@ -369,7 +399,7 @@ def main(argv=None):
     if first not in ("worker", "launcher", "run", "token"):        # a data plane never uses an add-on
         for plug in plugins.load():
             plugins.ask(plug, "commands", add)
-    for name in ("push", "trigger", "runs", "costs", "budget", "govern", "mcp"):
+    for name in ("push", "trigger", "runs", "trace", "costs", "budget", "govern", "mcp"):
         sub.choices[name].add_argument("--url", help="the control plane's address (or set ROWHAWK_URL)")
     for name in ("push", "budget", "govern"):
         sub.choices[name].add_argument("--by", default=os.environ.get("USER") or os.environ.get("USERNAME") or "cli", help="your name, for the change history")

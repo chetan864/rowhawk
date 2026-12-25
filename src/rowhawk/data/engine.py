@@ -5,7 +5,8 @@ import re
 from dataclasses import dataclass
 
 from ..spec import MOMENT
-from ..sqlgen import all_checks
+from ..sqlgen import all_checks, start_point
+from ..trace import Trace
 
 
 @dataclass
@@ -78,14 +79,17 @@ def describe(p, engine, most=2000, room=400_000):
 
 
 def run_pipeline(p, engine, since=None, before_load=lambda: None):
-    rows = 0
+    rows, trace = 0, getattr(engine, "trace", None) or Trace("")
     try:
+        trace.step = "start point"
         if p.load == "append":                               # the target itself knows best what it holds, so no row is added twice
             loaded = engine.mark(p)
             since = max(x for x in (since, loaded) if x) if since or loaded else None
         newest = engine.newest(p) if p.watermark else None
         next_start, note = start_of_next_run(p, newest, since)
+        trace.step, trace.window = "read", (start_point(p, since), newest)
         rows = engine.stage(p, since, newest)
+        trace.step = "check"
         idle = p.watermark and since and rows == 0
         if not idle:
             broken = [kind if kind.startswith("merge_keys") else f"{kind}:{value}"
@@ -93,6 +97,7 @@ def run_pipeline(p, engine, since=None, before_load=lambda: None):
             if broken:
                 raise QualityError("Quality check failed, target not changed: " + ", ".join(broken))
             before_load()
+            trace.step = "write"
             engine.load(p, next_start if p.load == "append" else None)
         return Result("OK", rows, next_start or since or "", note or ("Nothing new" if idle else ""))
     except QualityError as e:

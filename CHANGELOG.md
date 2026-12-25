@@ -11,6 +11,8 @@ New: your own encryption key. Set `kms_key` on a connection in the data plane's 
 
 New: passwords from HashiCorp Vault (`vault:PATH#FIELD`) or from a file (`file:/path`). They are read again for each pipeline, so a changed password needs no restart. The old and the new control plane token can work side by side while you change them.
 
+New: `rowhawk trace` shows every query of a run in order, with its time, its result and the warehouse's own id, and what was read and written, from which point in time.
+
 A wrong setting of an add-on now stops the control plane's start, with the reason.
 
 ## 0.6.0

@@ -86,6 +86,7 @@ ROUTES = [
      lambda s, a, b: {"run_id": s.start(_names(b["pipelines"], "pipelines") if b.get("pipelines") is not None else None, b.get("reload") is True, b.get("key"))}),
     ("GET", "/v1/runs", "admin", "The last 50 runs", lambda s, a, b: {"runs": s.runs()}),
     ("GET", "/v1/runs/{id}", "admin", "One run, with every pipeline in it", lambda s, a, b: _found(s.run(a[0]), "run")),
+    ("GET", "/v1/runs/{id}/trace", "admin", "Every query of a run, in order, with its time and the warehouse's own id, and what was read and written", lambda s, a, b: _found(s.trace(a[0]), "run")),
     ("GET", "/v1/costs", "admin", "This month's estimated cost of each connection, and its budget", lambda s, a, b: {"costs": s.costs()}),
     ("PUT", "/v1/budgets", "admin", "Set a monthly budget: {connection, monthly, action: warn or block}", _budget),
     ("GET", "/v1/catalog", "admin", "Who owns each table, and how sensitive each column is", lambda s, a, b: {"rows": s.catalog()}),
@@ -102,7 +103,7 @@ ROUTES = [
     ("POST", "/v1/worker/waiting", "worker", "What could start now, without taking it: {connections}",
      lambda s, a, b: {"waiting": s.waiting(_names(b.get("connections"), "connections"))}),
     ("POST", "/v1/worker/tasks/{id}/heartbeat", "worker", "Still working: {lease}", lambda s, a, b: _held(s.heartbeat(a[0], b.get("lease")))),
-    ("POST", "/v1/worker/tasks/{id}/report", "worker", "Finished: {lease, status, rows, seconds, cost, watermark, message, sources}", lambda s, a, b: _held(s.report(a[0], b.get("lease"), b))),
+    ("POST", "/v1/worker/tasks/{id}/report", "worker", "Finished: {lease, status, rows, seconds, cost, watermark, message, sources, trace}", lambda s, a, b: _held(s.report(a[0], b.get("lease"), b))),
 ]
 
 
@@ -123,7 +124,7 @@ SENDS = {        # what each call needs, so that customers can generate a client
     "POST /v1/worker/waiting": ({"connections": _list}, ["connections"]),
     "POST /v1/worker/tasks/{id}/heartbeat": ({"lease": _text}, ["lease"]),
     "POST /v1/worker/tasks/{id}/report": ({"lease": _text, "status": {"type": "string", "enum": ["OK", "FAILED"]}, "rows": {"type": "integer"}, "seconds": {"type": "number"},
-                                           "cost": {"type": "number"}, "watermark": _text, "message": _text, "sources": {"type": "object"}}, ["lease", "status", "rows"]),
+                                           "cost": {"type": "number"}, "watermark": _text, "message": _text, "sources": {"type": "object"}, "trace": {"type": "object"}}, ["lease", "status", "rows"]),
 }
 
 

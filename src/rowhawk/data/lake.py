@@ -9,6 +9,7 @@ import uuid
 
 from .. import sqlgen
 from ..spec import DELETED
+from ..trace import Trace
 
 
 class Lake:
@@ -18,6 +19,8 @@ class Lake:
         if kms_key and self.root.startswith("s3"):
             self._use_key(spark)
         self.df = None
+        self.trace = Trace("spark")
+        self.trace.app = getattr(spark.sparkContext, "applicationId", "")
         # Spark 3 turns a bad value into an empty one without a word. Fail instead, as the warehouses do.
         spark.conf.set("spark.sql.ansi.enabled", "true")
         # Without this, ${...} in a text value could read this machine's settings and passwords.
@@ -105,16 +108,22 @@ class Lake:
     def newest(self, p):
         self._views(p)
         # as text, so Spark's own time zone is used when it is read back
-        return self.spark.sql(f"SELECT CAST(({sqlgen.newest_sql(p, self._view)}) AS STRING)").first()[0]
+        sql = f"SELECT CAST(({sqlgen.newest_sql(p, self._view)}) AS STRING)"
+        with self.trace.timed(sql):
+            return self.spark.sql(sql).first()[0]
 
     def stage(self, p, since, until):
         self._views(p)
-        self.df = self.spark.sql(sqlgen.select_sql(p, "spark", self._view, since, until)).cache()
-        self.df.createOrReplaceTempView(sqlgen.stage_name(p, "spark"))
-        return self.df.count()
+        sql = sqlgen.select_sql(p, "spark", self._view, since, until)
+        with self.trace.timed(sql):
+            self.df = self.spark.sql(sql).cache()
+            self.df.createOrReplaceTempView(sqlgen.stage_name(p, "spark"))
+            return self.df.count()
 
     def check(self, p, kind, value):
-        return self.spark.sql(sqlgen.check_sql(p, kind, value, sqlgen.stage_name(p, "spark"))).first()[0]
+        sql = sqlgen.check_sql(p, kind, value, sqlgen.stage_name(p, "spark"))
+        with self.trace.timed(sql):
+            return self.spark.sql(sql).first()[0]
 
     def mark(self, p):
         """What an append has loaded so far, or None if that isn't known or the target was emptied."""
@@ -129,6 +138,11 @@ class Lake:
         return max(first + later, default=None)
 
     def load(self, p, mark=None):
+        what = sqlgen.merge_sql(p, self._name(p.target), sqlgen.stage_name(p, "spark")) if self.iceberg and p.load == "merge" else ""
+        with self.trace.timed(what or f"-- Spark writes {p.target} as {'Iceberg' if self.iceberg else 'a new Parquet version'}, {p.load}"):
+            self._load(p, mark)
+
+    def _load(self, p, mark):
         rows = self.df.where(f"{DELETED} = 0") if p.delete_when else self.df
         rows = rows.select(*p.names)
         if self.iceberg:

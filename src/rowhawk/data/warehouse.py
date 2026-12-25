@@ -1,17 +1,22 @@
 """ELT: the raw data is already in the warehouse, so the work is SQL that runs there."""
 from .. import sqlgen
+from ..trace import Trace
 
 
 class Warehouse:
     kms = ""                                                 # only BigQuery takes a key for each table
 
     def __init__(self, con, dialect):
-        self.con, self.dialect = con, dialect
+        self.con, self.dialect, self.trace = con, dialect, Trace(dialect)
 
     def run(self, sql):
-        cur = self.con.cursor()
-        cur.execute(sql)
-        return cur
+        with self.trace.timed(sql) as t:
+            cur = self.con.cursor()
+            try:
+                cur.execute(sql)
+            finally:
+                t["id"] = getattr(cur, "sfqid", "")              # Snowflake's own id for the query
+            return cur
 
     def one(self, sql):
         return self.run(sql).fetchone()[0]
@@ -64,17 +69,20 @@ class BigQuery(Warehouse):
     """BigQuery has no open connection, so the transaction goes in one script. If a step fails, all of it is undone."""
 
     def __init__(self, client, kms=""):
-        self.con, self.dialect, self.kms = client, "bigquery", kms
+        self.con, self.dialect, self.kms, self.trace = client, "bigquery", kms, Trace("bigquery")
 
-    def run(self, sql):
-        return self.con.query(sql).result()
+    def run(self, sql, **more):
+        with self.trace.timed(sql) as t:
+            job = self.con.query(sql, **more)
+            t["id"] = getattr(job, "job_id", "")
+            return job.result()
 
     def one(self, sql):
         if not self.kms:
             return next(iter(self.run(sql)))[0]
         from google.cloud import bigquery                    # BigQuery keeps each answer in a hidden table for a day, so that needs the key too
         cfg = bigquery.QueryJobConfig(destination_encryption_configuration=bigquery.EncryptionConfiguration(kms_key_name=self.kms))
-        return next(iter(self.con.query(sql, job_config=cfg).result()))[0]
+        return next(iter(self.run(sql, job_config=cfg)))[0]
 
     def _uses_key(self, name):
         """A table that was made earlier keeps the key it has. So look, and stop before any row goes in with the wrong one."""
