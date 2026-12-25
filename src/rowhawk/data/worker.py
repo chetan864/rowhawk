@@ -23,7 +23,10 @@ class ConfigError(ValueError):
 
 
 def load_config(text):
-    cfg = tomllib.loads(text)
+    try:
+        cfg = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{e}. On Windows, write folders with / or put the path in 'single quotes'") from None
     allow, cons = cfg.get("allow", {}), cfg.get("connections", {})
     if not allow.get("read") or not allow.get("write"):
         raise ConfigError("[allow] needs read and write lists, for example read = [\"raw.*\"]")

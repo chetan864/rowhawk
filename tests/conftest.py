@@ -53,7 +53,7 @@ class Lab:
         self.kind, self.tmp, self.spark = kind, tmp, spark
         self.raw, self.store = read_raw(), Store(str(tmp / "control.db"))
         self.mode = "ETL" if kind in ("spark", "iceberg") else "ELT"
-        con = {"duckdb": f'type = "duckdb"\npath = "{tmp}/w.db"', "spark": f'type = "spark"\nroot = "{tmp}/lake"\nraw_format = "csv"',
+        con = {"duckdb": f'type = "duckdb"\npath = "{tmp.as_posix()}/w.db"', "spark": f'type = "spark"\nroot = "{tmp.as_posix()}/lake"\nraw_format = "csv"',
                "iceberg": 'type = "spark"\ntable_format = "iceberg"\ncatalog = "lake"',
                "bigquery": 'type = "bigquery"'}.get(kind)
         if kind in ("postgres", "redshift"):
@@ -82,6 +82,8 @@ class Lab:
                 e.run(f"DROP SCHEMA IF EXISTS {s} CASCADE")
                 e.run(f"CREATE SCHEMA {s}")
             e.close()
+        if kind == "iceberg":
+            spark.sql("DROP TABLE IF EXISTS lake.mart.sales")
         self.write_raw()
 
     def write_raw(self):

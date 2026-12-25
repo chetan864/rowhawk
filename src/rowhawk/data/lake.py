@@ -16,6 +16,8 @@ class Lake:
         self.spark, self.root, self.raw_format, self.iceberg = spark, root.rstrip("/"), raw_format, table_format == "iceberg"
         self.catalog = catalog
         self.df = None
+        # Spark 3 turns a bad value into an empty one without a word. Fail instead, as the warehouses do.
+        spark.conf.set("spark.sql.ansi.enabled", "true")
 
     # ---- where tables live
     def _folder(self, table):

@@ -163,7 +163,7 @@ def test_nothing_loads_when_the_control_plane_is_gone():
     assert w.do({"task_id": "x", "pipeline_id": "sales", "row": ROW, "lease": "l", "lease_seconds": 60}).status == "FAILED" and not e.loaded
 
 
-@pytest.mark.parametrize("text", ["", CFG.replace("read", "red"), CFG + 'password = "hunter2"\n', CFG + "price_per_hour = -1\n", CFG.replace("duckdb", "oracle")])
+@pytest.mark.parametrize("text", ["", CFG.replace("read", "red"), CFG + 'password = "hunter2"\n', CFG + "price_per_hour = -1\n", CFG.replace("duckdb", "oracle"), CFG.replace(":memory:", "C:\\Users\\x")])
 def test_bad_settings_are_refused(text):
     with pytest.raises(ConfigError):
         load_config(text)
