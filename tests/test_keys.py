@@ -73,7 +73,7 @@ def test_a_table_with_another_key_is_not_loaded(key):
     assert not any("INSERT" in s for s, _ in g.asked)
 
 
-def test_files_without_the_key_never_go_live(spark, tmp_path):
+def test_spark_files_without_the_key_never_go_live(spark, tmp_path):
     from rowhawk.data.lake import Lake
     (tmp_path / "raw").mkdir()
     (tmp_path / "raw/orders.csv").write_text("order_id,amount\n1,5\n")
@@ -96,7 +96,7 @@ def test_files_without_the_key_never_go_live(spark, tmp_path):
 
 @pytest.mark.skipif(not os.environ.get("ROWHAWK_TEST_S3"), reason="CI only: Spark's real S3 driver against a stand-in for S3")
 @pytest.mark.parametrize("fmt", ["parquet", "iceberg"])
-def test_s3_really_gets_the_key(fmt, tmp_path):
+def test_s3_on_spark_really_gets_the_key(fmt, tmp_path):
     import boto3
     from pyspark.sql import SparkSession
 

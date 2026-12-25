@@ -64,7 +64,7 @@ jobs:
       - run: |
           moto_server -p 5555 >/dev/null 2>&1 &
           sleep 3
-          pytest -q --tb=short tests/test_keys.py
+          pytest -q --tb=short tests/test_keys.py -k s3_on_spark
         env:
           ROWHAWK_TEST_S3: "org.apache.hadoop:hadoop-aws:3.3.4,org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.10.0"
           AWS_ENDPOINT_URL: http://127.0.0.1:5555
