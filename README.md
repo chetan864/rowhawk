@@ -5,7 +5,7 @@
 One engine reads a control table: what to read, how to join it, where to write it. It runs ETL on Spark and ELT inside your warehouse, on the cloud you already use.
 
 ```
-pip install "rowhawk[duckdb] @ https://github.com/chetan864/rowhawk/archive/refs/heads/main.zip"
+pip install "rowhawk[duckdb]"
 rowhawk demo
 ```
 

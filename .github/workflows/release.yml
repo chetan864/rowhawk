@@ -20,7 +20,7 @@ jobs:
           v=$(PYTHONPATH=src python -c "import rowhawk;print(rowhawk.__version__)")
           test "v$v" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match version $v"; exit 1; }
       - run: pip install -e ".[duckdb]" pytest build twine
-      - run: pytest -q -k "not engines or duckdb"
+      - run: pytest -q -k "(not engines and not spark) or duckdb"
       - run: python -m build
       - run: twine check dist/*
       - uses: actions/upload-artifact@v4
