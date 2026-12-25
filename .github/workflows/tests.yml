@@ -62,12 +62,15 @@ jobs:
         with: {distribution: temurin, java-version: "17"}
       - run: pip install -e . "pyspark==3.5.*" "moto[server]" boto3 pytest
       - run: |
-          moto_server -p 5555 >/dev/null 2>&1 &
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout /tmp/k.pem -out /tmp/c.pem -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 2>/dev/null
+          sudo "$JAVA_HOME/bin/keytool" -importcert -noprompt -cacerts -storepass changeit -alias standin -file /tmp/c.pem
+          moto_server -p 5555 -c /tmp/c.pem -k /tmp/k.pem >/tmp/moto.log 2>&1 &
           sleep 3
-          pytest -q --tb=short tests/test_keys.py -k s3_on_spark
+          pytest -q --tb=short tests/test_keys.py -k s3_on_spark || { tail -5 /tmp/moto.log; exit 1; }
         env:
           ROWHAWK_TEST_S3: "org.apache.hadoop:hadoop-aws:3.3.4,org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.10.0"
-          AWS_ENDPOINT_URL: http://127.0.0.1:5555
+          AWS_ENDPOINT_URL: https://127.0.0.1:5555
+          AWS_CA_BUNDLE: /tmp/c.pem
           AWS_ACCESS_KEY_ID: test
           AWS_SECRET_ACCESS_KEY: test
           AWS_DEFAULT_REGION: us-east-1
