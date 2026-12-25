@@ -6,12 +6,13 @@ import os
 import pathlib
 import secrets
 import shutil
+import sqlite3
 import sys
 import time
 
 from . import __version__
 from .client import ApiError, Client
-from .spec import ControlError, check_set, is_active, parse_row, read_csv
+from .spec import NAME, ControlError, check_set, is_active, parse_all, parse_row, read_csv
 
 SAMPLES = pathlib.Path(__file__).parent / "samples"
 
@@ -42,6 +43,8 @@ def load_raw(folder, path):
     con = duckdb.connect(str(path))
     con.execute("CREATE SCHEMA IF NOT EXISTS raw; CREATE SCHEMA IF NOT EXISTS mart;")
     for f in sorted(pathlib.Path(folder).glob("*.csv")):
+        if not NAME.match(f.stem):
+            raise ControlError(f"{f.name}: use only letters, numbers and _ in the file name, because it becomes a table name")
         con.execute(f"CREATE OR REPLACE TABLE raw.{f.stem} AS SELECT * FROM read_csv_auto(?, header = true)", [str(f)])
     con.close()
 
@@ -116,6 +119,9 @@ def cmd_run(a):
     from .control.store import Store
     from .data.worker import Worker, load_config
     store = Store(a.db)
+    near = pathlib.Path(a.control).with_name("catalog.csv")
+    if a.catalog or near.exists():
+        store.save_catalog(read_csv(a.catalog or near), "file")
     store.save(read_csv(a.control), "file")
     cfg = load_config(pathlib.Path(a.config).read_text())
     if a.load_raw:
@@ -240,7 +246,8 @@ def cmd_govern(a):
         return 0
     if len(a.files) == 2:                                    # from files, without a control plane
         pipes, cat = check_set(read_csv(a.files[0])), govern.parse_catalog(read_csv(a.files[1]))
-        issues, page = [vars(i) for i in govern.check(pipes, cat)], lambda: govern.report(pipes, cat)
+        every = parse_all(read_csv(a.files[0]))
+        issues, page = [vars(i) for i in govern.check(pipes, cat, every)], lambda: govern.report(pipes, cat, every=every)
     elif not a.files or a.action == "push":
         c = Client.from_env(a.url)
         got = c.call("PUT", "/v1/catalog", {"rows": read_csv(a.files[0]), "changed_by": a.by}) if a.action == "push" and a.files else c.call("GET", "/v1/governance")
@@ -284,6 +291,7 @@ def main(argv=None):
     s.add_argument("control")
     s.add_argument("--config", default="worker.toml")
     s.add_argument("--db", default="control.db", help="the run history")
+    s.add_argument("--catalog", help="owners and labels (default: catalog.csv next to the control table)")
     s.add_argument("--load-raw", metavar="FOLDER", help="first load this folder's CSV files into DuckDB as raw tables")
     s.add_argument("--pipeline", action="append")
     s.add_argument("--reload", action="store_true", help="read everything again from the start")
@@ -336,6 +344,8 @@ def main(argv=None):
         print(f"This file isn't there: {e.filename}", file=sys.stderr)
     except ApiError as e:
         print(str(e), file=sys.stderr)
+    except sqlite3.Error as e:
+        print(f"The history file can't be used: {e}. Check --db: the path, its permissions, and that it is RowHawk's own file", file=sys.stderr)
     except (OSError, json.JSONDecodeError) as e:
         print(f"That didn't work: {e}", file=sys.stderr)
     return 2

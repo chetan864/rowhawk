@@ -86,29 +86,39 @@ def column_sources(p):
     return out
 
 
-def lineage(pipes, cat):
-    """One line for each output column, in run order. The class follows the data from table to table."""
-    known, out = {}, []
-
-    def cls(con, table, col):
-        said, came = label(cat, con, table, col), known.get((con, table.lower(), col.lower()), "")
+def _flow(p, cat, known):
+    def cls(table, col):
+        said, came = label(cat, p.connection, table, col), known.get((p.connection, table.lower(), col.lower()), "")
         return max((c for c in (said, came) if c), key=RANK.get, default="")
-    for p in pipes:
-        for name, sources, how in column_sources(p):
-            top = max((c for c in (cls(p.connection, t, c) for t, c in sources) if c), key=RANK.get, default="")
-            carries = ("public" if top else "") if how == "masked" else "internal" if how == "counted" and top in ("confidential", "restricted") else "confidential" if how == "last 4" and top == "restricted" else top
-            known[(p.connection, p.target.lower(), name.lower())] = carries
-            out.append({"pipeline": p.id, "connection": p.connection, "target": p.target, "column": name, "sources": [f"{t}.{c}" for t, c in sources],
-                        "how": how, "source_class": top, "carries": carries, "target_class": label(cat, p.connection, p.target, name)})
-    return out
+    for name, sources, how in column_sources(p):
+        top = max((c for c in (cls(t, c) for t, c in sources) if c), key=RANK.get, default="")
+        carries = ("public" if top else "") if how == "masked" else "internal" if how == "counted" and top in ("confidential", "restricted") else "confidential" if how == "last 4" and top == "restricted" else top
+        yield name, sources, how, top, carries
 
 
-def check(pipes, cat):
+def lineage(pipes, cat, every=()):
+    """One line for each output column. The class follows the data from table to table, in any order.
+
+    every holds all pipelines, also the ones that are switched off, because the data that they wrote is still there.
+    """
+    known, again = {}, True
+    while again:                     # a class can only go up, so this ends
+        again = False
+        for p in [*every, *pipes]:
+            for name, _, _, _, carries in _flow(p, cat, known):
+                key = (p.connection, p.target.lower(), name.lower())
+                if carries and RANK[carries] > RANK.get(known.get(key, ""), -1):
+                    known[key], again = carries, True
+    return [{"pipeline": p.id, "connection": p.connection, "target": p.target, "column": name, "sources": [f"{t}.{c}" for t, c in sources], "how": how, "source_class": top,
+             "carries": carries, "target_class": label(cat, p.connection, p.target, name)} for p in pipes for name, sources, how, top, carries in _flow(p, cat, known)]
+
+
+def check(pipes, cat, every=()):
     """What is wrong. 'block' stops the pipeline. 'warn' goes in the report."""
     issues = []
     if not cat:
         return issues
-    for x in lineage(pipes, cat):
+    for x in lineage(pipes, cat, every):
         where = f"{x['target']}.{x['column']}"
         if x["carries"] and x["target_class"] and RANK[x["carries"]] > RANK[x["target_class"]]:
             issues.append(Issue(BLOCK, "data in a less protected table", x["pipeline"],
@@ -117,17 +127,17 @@ def check(pipes, cat):
             issues.append(Issue(WARN, "sensitive data in a table with no label", x["pipeline"], f"{where} gets {x['carries']} data from {', '.join(x['sources'])}. Label it in the catalog"))
     for p in pipes:
         for t in sorted(set(p.sources.values())):
-            if not any(k[0] == p.connection and k[1] == t.lower() and r["class"] for k, r in cat.items()) and all(q.target.lower() != t.lower() for q in pipes):
+            if not any(k[0] == p.connection and k[1] == t.lower() and r["class"] for k, r in cat.items()) and all(q.target.lower() != t.lower() for q in [*pipes, *every]):
                 issues.append(Issue(WARN, "source with no label", p.id, f"nobody has said how sensitive {t} is"))
         if not owner(cat, p.connection, p.target):
             issues.append(Issue(WARN, "no owner", p.id, f"nobody owns {p.target}"))
     return issues
 
 
-def blocked(pipes, cat):
+def blocked(pipes, cat, every=()):
     """pipeline -> the first reason that it must not run"""
     out = {}
-    for i in check(pipes, cat):
+    for i in check(pipes, cat, every):
         if i.level == BLOCK:
             out.setdefault(i.pipeline, i.message)
     return out
@@ -162,10 +172,10 @@ def write_csv(rows):
     return out.getvalue()
 
 
-def report(pipes, cat, changes=(), when=None):
+def report(pipes, cat, changes=(), when=None, every=()):
     """One HTML page for an auditor. It has no scripts and loads nothing from the internet."""
     e = lambda x: html.escape(str(x))
-    lines, issues = lineage(pipes, cat), check(pipes, cat)
+    lines, issues = lineage(pipes, cat, every), check(pipes, cat, every)
     stop = [i for i in issues if i.level == BLOCK]
     chip = lambda c: f'<span class="c {e(c) or "none"}">{e(c) or "no label"}</span>'
 

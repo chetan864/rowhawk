@@ -1,7 +1,11 @@
-"""Turn one checked pipeline into SQL for a warehouse or for Spark. ETL and ELT share the SELECT, so they agree."""
+"""Turn one checked pipeline into SQL for a warehouse or for Spark. ETL and ELT start from the same SELECT.
+
+The engines still differ in small ways, such as how CAST rounds and how UPPER treats ß. The README lists them.
+"""
 import datetime as dt
 
 import sqlglot
+from sqlglot import exp
 
 from .spec import DELETED, unmask
 
@@ -9,7 +13,12 @@ DIALECTS = ("duckdb", "postgres", "redshift", "snowflake", "bigquery", "spark")
 
 
 def _x(text, dialect):
-    return unmask(sqlglot.parse_one(text)).sql(dialect=dialect)
+    tree = unmask(sqlglot.parse_one(text))
+    if dialect == "postgres":        # Postgres can only round to decimals when the number is exact
+        for r in list(tree.find_all(exp.Round)):
+            if r.args.get("decimals") is not None:
+                r.set("this", exp.cast(r.this.copy(), "decimal"))
+    return tree.sql(dialect=dialect)
 
 
 def start_point(p, since):
@@ -107,7 +116,7 @@ def load_sql(p, dialect):
     elif p.load == "merge" and dialect == "bigquery":
         return [merge_sql(p, p.target, staged)]
     elif p.load == "merge":
-        out.append(f"DELETE FROM {p.target} USING {staged} AS s WHERE " + " AND ".join(f"{table}.{k} = s.{k}" for k in p.keys))
+        out.append(f"DELETE FROM {p.target} USING {staged} AS rowhawk_new WHERE " + " AND ".join(f"{table}.{k} = rowhawk_new.{k}" for k in p.keys))
     out.append(f"INSERT INTO {p.target} ({cols}) SELECT {cols} FROM {staged}" + (f" WHERE {DELETED} = 0" if p.delete_when else ""))
     return out
 

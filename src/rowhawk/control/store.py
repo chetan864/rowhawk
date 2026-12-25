@@ -1,7 +1,6 @@
 """The control plane's memory: every version of every row, and every run. SQLite, one file."""
 import datetime as dt
 import json
-import re
 import secrets
 import sqlite3
 import threading
@@ -9,7 +8,7 @@ import time
 from contextlib import contextmanager
 
 from .. import govern
-from ..spec import FIELDS, ControlError, check_set, is_active, parse_row
+from ..spec import FIELDS, MOMENT, ControlError, check_set, parse_all, parse_row
 
 LEASE_SECONDS = 120
 
@@ -77,7 +76,7 @@ class Store:
             if len({r["pipeline_id"] for r in rows}) != len(rows):
                 raise ControlError("the same pipeline_id is sent twice")
             merged.update({r["pipeline_id"]: r for r in rows})
-            stop = govern.blocked(check_set(list(merged.values())), self._catalog())
+            stop = govern.blocked(check_set(list(merged.values())), self._catalog(), parse_all(merged.values()))
             bad = next((r["pipeline_id"] for r in rows if r["pipeline_id"] in stop), None)
             if bad:
                 raise ControlError(f"governance: pipeline '{bad}': {stop[bad]}")
@@ -110,10 +109,13 @@ class Store:
     def _active(self):
         return check_set([p["row"] for p in self.pipelines()])
 
+    def _every(self):
+        return parse_all(p["row"] for p in self.pipelines())
+
     def governance(self):
         with self.lock:
-            pipes, cat = self._active(), self._catalog()
-        return {"issues": [vars(i) for i in govern.check(pipes, cat)], "lineage": govern.lineage(pipes, cat), "labels": len(cat)}
+            pipes, cat, every = self._active(), self._catalog(), self._every()
+        return {"issues": [vars(i) for i in govern.check(pipes, cat, every)], "lineage": govern.lineage(pipes, cat, every), "labels": len(cat)}
 
     def changes(self, limit=200):
         got = [{"changed_at": r["changed_at"], "changed_by": r["changed_by"], "what": f"pipeline {r['id']}, version {r['version']}"} for r in self._all("SELECT * FROM pipelines")]
@@ -123,7 +125,7 @@ class Store:
 
     def governance_report(self):
         with self.lock:
-            return govern.report(self._active(), self._catalog(), self.changes())
+            return govern.report(self._active(), self._catalog(), self.changes(), every=self._every())
 
     # ---- money
     def costs(self):
@@ -165,7 +167,7 @@ class Store:
                 raise ControlError("there is no active pipeline to run")
             if reload and any(p.load == "append" for p in pipes):
                 raise ControlError("an append pipeline can't be reloaded, because its rows would be added twice: " + ", ".join(p.id for p in pipes if p.load == "append"))
-            run_id, stop = secrets.token_hex(6), govern.blocked(every, self._catalog())
+            run_id, stop = secrets.token_hex(6), govern.blocked(every, self._catalog(), parse_all(p["row"] for p in table.values()))
             for p in pipes:
                 db.execute("INSERT INTO tasks (task_id, run_id, pipeline_id, version, connection, target, ord, fresh, fingerprint, status, created_at) "
                            "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (secrets.token_hex(8), run_id, p.id, table[p.id]["version"], p.connection, p.target.lower(),
@@ -248,9 +250,9 @@ class Store:
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v < 1e9 for v in (seconds, cost)):
             raise ControlError("seconds and cost must be numbers")
         mark, message = str(body.get("watermark") or ""), str(body.get("message") or "")
-        if status not in ("OK", "FAILED") or not isinstance(rows, int) or isinstance(rows, bool) or rows < 0:
+        if status not in ("OK", "FAILED") or not isinstance(rows, int) or isinstance(rows, bool) or not 0 <= rows < 10**15:
             raise ControlError("a report needs a status (OK or FAILED) and a row count")
-        if mark and not re.fullmatch(r"\d{4}-\d\d-\d\d([ T]\d\d:\d\d(:\d\d(\.\d{1,9})?)?( ?[+-]\d\d:?\d\d|Z)?)?", mark):
+        if mark and not MOMENT.match(mark):
             raise ControlError("the watermark must be a date or a time")
         with self._tx() as db:
             t = self._held(db, task_id, lease)

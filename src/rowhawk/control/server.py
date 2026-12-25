@@ -196,6 +196,10 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
                 body = json.loads(self._raw() or b"{}")
             except (ValueError, RecursionError):
                 raise Refused(400, "The request is not valid JSON") from None
+            try:
+                json.dumps(body, ensure_ascii=False).encode()
+            except UnicodeEncodeError:
+                raise Refused(400, "The request has broken characters in it") from None
             if not isinstance(body, dict):
                 raise Refused(400, "Send a JSON object")
             return body

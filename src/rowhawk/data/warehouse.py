@@ -35,7 +35,10 @@ class Warehouse:
                 self.run(sql)
             self.run("COMMIT")
         except Exception:
-            self.run("ROLLBACK")
+            try:
+                self.run("ROLLBACK")
+            except Exception:                                # the database has already undone it; the first error is the one to show
+                pass
             raise
 
     def close(self):

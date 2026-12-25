@@ -73,7 +73,7 @@ rowhawk trigger --wait
 | run_order | lower numbers run first | `1` |
 | active | `Y` or `N` | `Y` |
 
-Functions you can use: SUM, COUNT, AVG, MIN, MAX, COALESCE, UPPER, LOWER, TRIM, ROUND, ABS, CAST, CASE, CONCAT and MASK. Rows hold pieces of SQL, so anything else, such as a second statement, a subquery or a comment, is refused.
+Functions you can use: SUM, COUNT, AVG, MIN, MAX, COALESCE, UPPER, LOWER, TRIM, ROUND, ABS, CAST, CASE, CONCAT and MASK. Text goes in single quotes. Rows hold pieces of SQL, so anything that is not on this list, such as a second statement, a subquery, a window function or a comment, is refused.
 
 ## Where it runs, and what has been tested
 
@@ -107,7 +107,7 @@ rowhawk govern report pipelines.csv catalog.csv             # one page for an au
 rowhawk govern push catalog.csv                             # the control plane now enforces it
 ```
 
-- **It stops leaks before they run.** If a confidential column would reach a table labelled internal, the pipeline can't be saved. If the label came later, the pipeline is stopped at its next run. Other pipelines carry on.
+- **It stops leaks before they run**, on the control plane and in `rowhawk run`, which uses the `catalog.csv` next to the control table. If a confidential column would reach a table labelled internal, the pipeline can't be saved. If the label came later, the pipeline is stopped at its next run. Other pipelines carry on.
 - **The label follows the data**, even through tables that nobody labelled.
 - **Mask in the row.** `MASK(c.customer_name)` writes `****`. `MASK(c.card, 4)` keeps the last 4 characters of values with 8 or more.
 - **It keeps the history.** Every version of the control table and the catalog is kept, with the name that was given and the time.
@@ -185,6 +185,9 @@ dbt is great for SQL inside the warehouse. RowHawk also covers Spark jobs outsid
 
 - **Use it for the common work**: copy, join, filter, total and load. Write a normal job for complex logic, or the table becomes harder to read than code.
 - With `table_format = "parquet"`, each run rewrites the whole target and keeps old versions, so set a cleanup rule. Use `"iceberg"` for big tables.
+- **ETL and ELT can differ in small ways**, because the engines do. `CAST` to INT rounds in a warehouse and cuts off in Spark, a decimal number turned into text looks different (`1.0E7` or `10000000`), and `UPPER` treats letters such as ß differently. Compare the results if you move a pipeline from one to the other.
+- A row dated more than a day in the future is reported. A merge still loads it and keeps reading from yesterday. An append stops until you fix the date.
+- If a table once received sensitive data, label the table itself. RowHawk follows the current rows, not old versions.
 - Late rows older than `lookback_minutes` are missed. `--reload` reads everything again.
 - Rows with an empty watermark are not read. An append can miss a late row with the same timestamp as the last run, and can repeat rows if the machine stops between the load and the report. Prefer merge.
 - If a target already exists and you add a column to `select_columns`, add the column to the target first.

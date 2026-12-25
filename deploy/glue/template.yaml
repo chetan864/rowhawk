@@ -80,7 +80,7 @@ Resources:
       ExecutionProperty: {MaxConcurrentRuns: 1}
       Command: {Name: glueetl, PythonVersion: "3", ScriptLocation: !Sub "s3://${Bucket}/rowhawk/job.py"}
       DefaultArguments:
-        --additional-python-modules: !Sub "s3://${Bucket}/rowhawk/rowhawk-0.4.0-py3-none-any.whl"
+        --additional-python-modules: !Sub "s3://${Bucket}/rowhawk/rowhawk-0.4.1-py3-none-any.whl"
         --mode: alone
         --control: !Sub "s3://${Bucket}/rowhawk/pipelines.csv"
         --config: !Sub "s3://${Bucket}/rowhawk/worker.toml"

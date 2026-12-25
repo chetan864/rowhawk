@@ -5,6 +5,7 @@ own sources are allowed. The control plane checks a row when it is saved, and th
 """
 import csv
 import hashlib
+import io
 import json
 import re
 from dataclasses import dataclass
@@ -20,7 +21,20 @@ TABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,99}\.[A-Za-z_][A-Za-z0-9_]{0,99}\Z"
 CHECKS = {"not_null", "unique", "min_rows"}
 DELETED = "rowhawk_deleted"
 FUNCTIONS = (exp.Sum, exp.Count, exp.Avg, exp.Min, exp.Max, exp.Coalesce, exp.Upper, exp.Lower, exp.Trim,
-             exp.Round, exp.Abs, exp.Cast, exp.Case, exp.If, exp.Concat, exp.And, exp.Or)
+             exp.Round, exp.Abs, exp.Cast, exp.Case, exp.If, exp.Concat)
+PARTS = (exp.Column, exp.Identifier, exp.Literal, exp.Null, exp.Boolean, exp.Alias, exp.Paren, exp.And, exp.Or, exp.Not, exp.EQ, exp.NEQ, exp.GT, exp.GTE,
+         exp.LT, exp.LTE, exp.Is, exp.In, exp.Between, exp.Like, exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod, exp.Neg, exp.DPipe, exp.Distinct,
+         exp.DataType, exp.DataTypeParam)
+_T = exp.DataType.Type
+TYPES = {_T.INT, _T.BIGINT, _T.SMALLINT, _T.DECIMAL, _T.DOUBLE, _T.FLOAT, _T.VARCHAR, _T.TEXT, _T.BOOLEAN, _T.DATE, _T.TIMESTAMP, _T.TIMESTAMPTZ}
+# Words that at least one engine refuses as a plain name.
+RESERVED = set("""all alter analyse analyze and any array as asc asymmetric authorization between binary both by case cast check collate column connect constraint create cross cube current
+ current_date current_role current_time current_timestamp current_user default deferrable delete desc describe distinct do drop else end end_exec enum except exclude exists explain extract false
+ fetch following for foreign freeze from full grant group grouping groups hash having if ignore ilike in increment initially inner insert intersect interval into is isnull join lateral leading left
+ like limit localtime localtimestamp lookup merge minus natural new no not notnull null nulls of off offset old on only open or order outer over overlaps partition placing preceding primary proto
+ qualify range recursive references regexp respect returning revoke right rlike rollup row rows sample select session_user set similar snapshot some start struct symmetric sysdate table tablesample
+ tag then to top trailing treat trigger true unbounded union unique unnest unpivot update user using values variadic verbose when whenever where window with within""".split())
+MOMENT = re.compile(r"\d{4}-\d\d-\d\d([ T]\d\d:\d\d(:\d\d(\.\d{1,9})?)?( ?[+-]\d\d(:?\d\d)?|Z)?)?\Z")
 
 
 class ControlError(ValueError):
@@ -77,7 +91,12 @@ class Pipeline:
 
 
 def _split(text, sep=";"):
-    return [x.strip() for x in (text or "").split(sep) if x.strip()]
+    """Splits on the sign, but not inside quotes."""
+    return [x.strip() for x in re.findall(r"(?:'(?:[^']|'')*'|[^" + re.escape(sep) + r"])+", text or "") if x.strip()]
+
+
+def plain_name(name):
+    return bool(NAME.match(name or "")) and name.lower() not in RESERVED
 
 
 def is_mask(node):
@@ -95,9 +114,19 @@ def unmask(tree):
     return tree.transform(swap)
 
 
+def _outside_quotes(text):
+    return re.sub(r"'(?:[^']|'')*'", "''", text)
+
+
 def _expression(text, where, aliases, masks=False):
-    if ";" in text or "--" in text or "/*" in text or "#" in text or "`" in text or '"' in text or "\\" in text:
-        raise ControlError(f"{where}: comments, ';', '#', backslashes, backticks and double quotes are not allowed: {text}")
+    """Allows only what is on the list. Everything else is refused, including things that nobody has thought of yet."""
+    if re.search(r'[$\\`"\x00-\x1f\x7f]', text):
+        raise ControlError(f"{where}: $, backslashes, backticks, double quotes and line breaks are not allowed: {text}")
+    plain = _outside_quotes(text)
+    if "'" in plain.replace("''", ""):
+        raise ControlError(f"{where}: a quote is not closed: {text}")
+    if any(x in plain for x in (";", "--", "/*", "#", "@", "?", ":", "{", "[")):
+        raise ControlError(f"{where}: comments and the signs ; # @ ? : {{ [ are not allowed outside quotes: {text}")
     try:
         parts = sqlglot.parse(text)
     except (sqlglot.errors.SqlglotError, RecursionError):
@@ -106,19 +135,28 @@ def _expression(text, where, aliases, masks=False):
         raise ControlError(f"{where}: write one expression: {text}")
     tree = parts[0]
     for node in tree.walk():
-        if isinstance(node, (exp.Query, exp.DDL, exp.DML, exp.Command, exp.Drop, exp.Table, exp.Star)) \
-                and not (isinstance(node, exp.Star) and isinstance(node.parent, exp.Count)):
-            raise ControlError(f"{where}: queries, commands and * are not allowed: {text}")
         if masks and is_mask(node):
             a = node.expressions
             top = node.parent is None or (isinstance(node.parent, exp.Alias) and node.parent.parent is None)
             if not (top and len(a) in (1, 2) and isinstance(a[0], exp.Column) and (len(a) == 1 or a[1].sql() == "4")):
                 raise ControlError(f"{where}: write MASK(o.card) or MASK(o.card, 4), on its own: {text}")
             continue
-        if isinstance(node, exp.Func) and not isinstance(node, FUNCTIONS):
+        if isinstance(node, exp.Star) and isinstance(node.parent, exp.Count):
+            continue
+        if isinstance(node, exp.Func) and type(node) not in FUNCTIONS and type(node) not in PARTS:
             raise ControlError(f"{where}: this function is not on the allowed list: {node.sql()}")
-        if isinstance(node, exp.Column) and (node.table not in aliases or node.args.get("db")):
+        if type(node) not in FUNCTIONS and type(node) not in PARTS:
+            raise ControlError(f"{where}: this is not allowed in a control row: {node.sql()[:80] or text[:80]}")
+        if isinstance(node, exp.Alias) and (not masks or node.parent):
+            raise ControlError(f"{where}: AS belongs only at the end of a select column: {text}")
+        if isinstance(node, exp.Binary) and (node.this is None or node.expression is None):
+            raise ControlError(f"{where}: this is not a valid expression: {text}")
+        if isinstance(node, exp.Column) and (node.table not in aliases or node.args.get("db") or isinstance(node.this, exp.Star)):
             raise ControlError(f"{where}: write the source before the column, for example o.order_id: {node.sql()}")
+        if isinstance(node, exp.Identifier) and not NAME.match(node.name):
+            raise ControlError(f"{where}: names may have letters, numbers and _ only: {node.name[:80]}")
+        if isinstance(node, exp.DataType) and node.this not in TYPES:
+            raise ControlError(f"{where}: CAST to one of INT, BIGINT, DECIMAL, DOUBLE, VARCHAR, BOOLEAN, DATE or TIMESTAMP: {node.sql()}")
     return tree
 
 
@@ -126,7 +164,7 @@ def _whole(row, col, at, default):
     text = str(row.get(col) or "").strip()
     if not text:
         return default
-    if not text.isdigit() or len(text) > 7:
+    if not re.fullmatch(r"[0-9]{1,7}", text):
         raise ControlError(f"{at(col)}: use a whole number")
     return int(text)
 
@@ -155,8 +193,8 @@ def parse_row(raw):
     sources = {}
     for item in _split(row["sources"]):
         alias, _, table = (x.strip() for x in item.partition("="))
-        if not NAME.match(alias) or not TABLE.match(table) or alias in sources:
-            raise ControlError(f"{at('sources')}: write alias=schema.table, each alias once: {item}")
+        if not plain_name(alias) or not TABLE.match(table) or alias.lower() in {x.lower() for x in sources}:
+            raise ControlError(f"{at('sources')}: write alias=schema.table, each alias once, and no SQL word such as order as an alias: {item}")
         sources[alias] = table
     if not sources:
         raise ControlError(f"{at('sources')}: at least one source is needed")
@@ -183,6 +221,8 @@ def parse_row(raw):
     for item in _split(row["select_columns"]):
         tree = _expression(item, at("select_columns"), sources, masks=True)
         name = tree.alias_or_name
+        if name and NAME.match(name) and name.lower() in RESERVED:
+            raise ControlError(f"{at('select_columns')}: '{name}' is an SQL word, so some databases refuse it as a column name. Use another name with AS: {item}")
         if not NAME.match(name or "") or name.lower() == DELETED:
             raise ControlError(f"{at('select_columns')}: give this a simple name with AS: {item}")
         aggregates = aggregates or bool(tree.find(exp.AggFunc))
@@ -236,6 +276,11 @@ def is_active(row):
     return str(row.get("active") or "").strip().upper() == "Y"
 
 
+def parse_all(rows):
+    """Every row, on or off. Governance needs the ones that are off too: the data they wrote is still there."""
+    return [parse_row(r) for r in rows]
+
+
 def check_set(rows):
     """Check a whole control table. Returns the active pipelines in the order they run."""
     parsed = [(parse_row(r), is_active(r)) for r in rows]
@@ -256,8 +301,13 @@ def check_set(rows):
 
 
 def read_csv(path):
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        rows = list(csv.DictReader(f))
+    with open(path, "rb") as f:
+        raw = f.read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ControlError(f"{path} isn't saved as UTF-8. In Excel, use Save As and pick 'CSV UTF-8 (Comma delimited)'") from None
+    rows = list(csv.DictReader(io.StringIO(text, newline="")))
     if any(None in r for r in rows):
         raise ControlError("the CSV has a row with too many columns. Put quotes around text that holds a comma")
     return rows

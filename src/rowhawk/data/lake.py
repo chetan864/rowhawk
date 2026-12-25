@@ -18,6 +18,8 @@ class Lake:
         self.df = None
         # Spark 3 turns a bad value into an empty one without a word. Fail instead, as the warehouses do.
         spark.conf.set("spark.sql.ansi.enabled", "true")
+        # Without this, ${...} in a text value could read this machine's settings and passwords.
+        spark.conf.set("spark.sql.variable.substitute", "false")
 
     # ---- where tables live
     def _folder(self, table):

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1
+Important security and data fixes. Please don't use 0.4.0 or older. Found by our AI test agent before release.
+- A control row could read tables outside its sources, or settings of the machine. Now only listed expressions are allowed.
+- One row with a date far in the future could hide all later rows. A number as the watermark could load rows twice.
+- `rowhawk run` now uses `catalog.csv`. A pipeline that is switched off still counts in governance.
+- ROUND works on Postgres, SQL words are refused as names, `;` is allowed inside quotes, and common mistakes get a plain message.
+
 ## 0.4.0
 Slack: commands to see and start pipelines, and a message when a run ends. AI agents: `rowhawk mcp` lets an assistant look at pipelines, runs and costs with its own limited token. It can start a run only if the owner allows it.
 
