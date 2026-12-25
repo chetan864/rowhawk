@@ -6,6 +6,10 @@ name = "my-laptop"
 read = ["raw.*", "mart.*"]
 write = ["mart.*"]
 
+# [pipehawk]                  # optional: your own PipeHawk explains why a pipeline failed (pip install pipehawk, then: pipehawk api)
+# url = "http://127.0.0.1:8702"
+# token = "env:PIPEHAWK_TOKEN"
+
 [connections.warehouse]
 type = "duckdb"
 path = "warehouse.duckdb"

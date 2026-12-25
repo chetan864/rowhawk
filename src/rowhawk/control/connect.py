@@ -117,9 +117,12 @@ def slack_answer(store, body, users, limit):
     return HELP
 
 
-def run_text(run):
+def run_text(run, whys=None):
     lines = [f"RowHawk run `{run['run_id']}`: *{run['status']}*"]
     lines += [f"{'✅' if p['status'] == 'OK' else '⏳' if p['status'] in ('WAITING', 'RUNNING') else '❌'} `{p['name']}` {p['status']}, {p['rows'] or 0} rows" + (f": {p['reason']}" if p["reason"] else "") for p in run["pipelines"][:40]]
+    for name, why in list((whys or {}).items())[:10]:        # PipeHawk's text comes from the data plane, so it can't carry a link or a mention
+        say = lambda x: re.sub(r"[<>&`*_~]", "", x).replace("://", ": //").replace("www.", "www .")  # noqa: E731
+        lines.append(f"💡 `{name}`: {say(why['title'])}. {say(why['cause'])}" + (f"\n      Try: {say(why['fix'][0])}" if why["fix"] else ""))
     return "\n".join(lines)
 
 
@@ -137,14 +140,14 @@ class Alerts:
     def run_ended(self, run):
         if run["status"] == "FAILED" or not self.only_failures:
             try:
-                self.todo.put_nowait(brief_run(run))
+                self.todo.put_nowait((brief_run(run), {t["pipeline_id"]: t["why"] for t in run["tasks"] if t.get("why")}))
             except queue.Full:
                 log.error("Too many alerts are waiting, so one was dropped")
 
     def _work(self):
         while True:
-            run = self.todo.get()
-            body = json.dumps({"text": run_text(run)}).encode()
+            run, whys = self.todo.get()
+            body = json.dumps({"text": run_text(run, whys)}).encode()
             for wait in (2, 10, None):
                 try:
                     self.send(body)

@@ -33,6 +33,10 @@ def table(rows, cols):
 
 def show_run(run):
     table(run["tasks"], ["pipeline_id", "status", "rows", "seconds", "cost", "watermark", "message"])
+    for t in run["tasks"]:
+        if t.get("why"):
+            print(f"\n{t['pipeline_id']}:")
+            show_why(t["why"])
     print(f"Run {run['run_id']}: {run['status']}")
     return 0 if run["status"] == "OK" else 1
 
@@ -249,6 +253,13 @@ def cmd_runs(a):
         table(c.call("GET", "/v1/runs")["runs"], ["run_id", "created_at", "pipelines", "ok", "failed", "skipped", "open", "cost"])
 
 
+def show_why(why):
+    if why:
+        print(f"  Why: {why['title']}. {why['cause']}")
+        for f in why["fix"]:
+            print(f"    - {f}")
+
+
 def cmd_trace(a):
     c = Client.from_env(a.url)
     runs = [] if a.run_id else c.call("GET", "/v1/runs")["runs"]
@@ -261,6 +272,7 @@ def cmd_trace(a):
             continue
         print(f"\n{t['pipeline_id']}: {t['status']}, {t['rows'] or 0} rows, {t['seconds'] or 0} s. {t['message'] or ''}".rstrip())
         x = t["trace"]
+        show_why(t.get("why"))
         if not x:
             print("  No queries were recorded: it hasn't finished, it didn't start, the data plane is older than 0.7, or its settings say trace = false")
             continue

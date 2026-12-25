@@ -44,3 +44,12 @@ def clean(got):
     return {**{k: text(got.get(k)) for k in ("engine", "app", "writes", "load")}, "left_out": size(got.get("left_out")),
             "reads": [{k: text(r.get(k)) for k in ("table", "from", "to", "by")} for r in (got.get("reads") if isinstance(got.get("reads"), list) else [])[:200] if isinstance(r, dict)],
             "steps": [{**{k: text(s.get(k)) for k in ("step", "id", "error")}, "sql": text(s.get("sql"), LONG), "seconds": size(s.get("seconds")), "ok": s.get("ok") is True} for s in got["steps"][:MOST * 2] if isinstance(s, dict)]}
+
+
+def clean_why(got):
+    """PipeHawk's general answer: a title, a cause and what to do. None if it isn't one."""
+    if not isinstance(got, dict) or not isinstance(got.get("title"), str) or not got["title"].strip():
+        return None
+    text = lambda x, n: " ".join(x.split())[:n] if isinstance(x, str) else ""  # noqa: E731
+    fix = got.get("fix") if isinstance(got.get("fix"), list) else []
+    return {"title": text(got["title"], 200), "cause": text(got.get("cause"), 600), "fix": [text(x, 400) for x in fix[:6] if isinstance(x, str) and x.strip()]}

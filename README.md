@@ -162,6 +162,16 @@ You see the exact SQL, the time of each step, which step failed, and the warehou
 
 A trace holds no rows and no error text, because an error can quote your data. The full message is in the data plane's own log. To send no traces, write `trace = false` at the top of the data plane's settings.
 
+### Let PipeHawk explain it
+
+[PipeHawk](https://chetan864.github.io/pipehawk/) is our free tool that explains failed jobs in plain English. Run it next to your data plane (`pip install pipehawk`, then `pipehawk api`, 0.7 or newer), and add this to the data plane's settings:
+
+    [pipehawk]
+    url = "http://127.0.0.1:8702"
+    token = "env:PIPEHAWK_TOKEN"
+
+When a pipeline fails, the data plane asks PipeHawk what the error means. The cause and what to do then appear in `rowhawk runs`, in the trace, in the Slack alert, in the webhook, and on the Pro dashboard. The error text goes only to your PipeHawk. The control plane gets a general answer that holds no value from the error. No AI is involved. If PipeHawk is off or slow, the run ends just as before, without the explanation.
+
 ## Data governance
 
 RowHawk already knows where every column comes from. Add a `catalog.csv` that says who owns each table and how sensitive each column is, and it can follow sensitive data from table to table.

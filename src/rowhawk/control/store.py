@@ -10,7 +10,7 @@ from contextlib import contextmanager
 
 from .. import govern
 from ..spec import FIELDS, MOMENT, ControlError, check_set, is_active, parse_all, parse_row
-from ..trace import clean
+from ..trace import clean, clean_why
 
 LEASE_SECONDS = 120
 log = logging.getLogger("rowhawk.control")
@@ -36,6 +36,7 @@ class Store:
                 rows INT, watermark TEXT, message TEXT, seconds REAL DEFAULT 0, cost REAL DEFAULT 0, created_at TEXT, started_at TEXT, ended_at TEXT);
             CREATE TABLE IF NOT EXISTS catalog (version INTEGER PRIMARY KEY, rows TEXT, changed_by TEXT, changed_at TEXT);
             CREATE TABLE IF NOT EXISTS budgets (connection TEXT PRIMARY KEY, monthly REAL, action TEXT, changed_by TEXT, changed_at TEXT);
+            CREATE TABLE IF NOT EXISTS whys (task_id TEXT PRIMARY KEY, why TEXT);
             CREATE TABLE IF NOT EXISTS traces (task_id TEXT PRIMARY KEY, pipeline_id TEXT, trace TEXT);
             CREATE TABLE IF NOT EXISTS starts (key TEXT PRIMARY KEY, run_id TEXT, at TEXT);
             CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status);
@@ -311,12 +312,14 @@ class Store:
         if not isinstance(sources, dict) or len(sources) > 1000 or not all(isinstance(t, dict) and len(t) <= 5000 and all(isinstance(v, str) for v in t.values()) for t in sources.values()):
             raise ControlError("sources must be {table: {column: type}}")
         sources = {t[:200]: {c[:200]: v[:100] for c, v in cols.items()} for t, cols in sources.items()}
-        trace = clean(body.get("trace"))
+        trace, why = clean(body.get("trace")), clean_why(body.get("why")) if status == "FAILED" else None
         with self._tx() as db:
             t = self._held(db, task_id, lease)
             if not t:
                 return False
             self._finish(db, t, status, rows, mark if status == "OK" else "", message[:300], seconds, cost)
+            if why:
+                db.execute("INSERT OR REPLACE INTO whys VALUES (?,?)", (task_id, json.dumps(why)))
             if trace:                                        # the last 100 of each pipeline are kept
                 db.execute("INSERT OR REPLACE INTO traces VALUES (?,?,?)", (task_id, t["pipeline_id"], json.dumps(trace)))
                 db.execute("DELETE FROM traces WHERE pipeline_id = ? AND rowid NOT IN (SELECT rowid FROM traces WHERE pipeline_id = ? ORDER BY rowid DESC LIMIT 100)", (t["pipeline_id"], t["pipeline_id"]))
@@ -338,19 +341,21 @@ class Store:
         return self._look(run_id)
 
     def _look(self, run_id):
-        tasks = self._all("SELECT pipeline_id, version, connection, ord AS run_order, status, worker, since, rows, seconds, cost, watermark, message, started_at, ended_at "
-                          "FROM tasks WHERE run_id = ? ORDER BY ord, pipeline_id", run_id)
+        tasks = self._all("SELECT t.pipeline_id, t.version, t.connection, t.ord AS run_order, t.status, t.worker, t.since, t.rows, t.seconds, t.cost, t.watermark, t.message, t.started_at, t.ended_at, w.why "
+                          "FROM tasks t LEFT JOIN whys w ON w.task_id = t.task_id WHERE t.run_id = ? ORDER BY t.ord, t.pipeline_id", run_id)
         if not tasks:
             return None
+        for t in tasks:
+            t["why"] = json.loads(t["why"]) if t["why"] else None
         states = {t["status"] for t in tasks}
         state = "RUNNING" if states & {"WAITING", "RUNNING"} else "FAILED" if "FAILED" in states else "OK"
         return {"run_id": run_id, "status": state, "tasks": tasks}
 
     def trace(self, run_id):
         """Every statement that each pipeline of a run sent, what it read and what it wrote."""
-        got = self._all("SELECT t.pipeline_id, t.connection, t.status, t.rows, t.seconds, t.message, t.worker, t.started_at, t.ended_at, x.trace FROM tasks t LEFT JOIN traces x ON x.task_id = t.task_id "
+        got = self._all("SELECT t.pipeline_id, t.connection, t.status, t.rows, t.seconds, t.message, t.worker, t.started_at, t.ended_at, x.trace, w.why FROM tasks t LEFT JOIN traces x ON x.task_id = t.task_id LEFT JOIN whys w ON w.task_id = t.task_id "
                         "WHERE t.run_id = ? ORDER BY t.ord, t.pipeline_id", run_id)
-        return {"run_id": run_id, "tasks": [{**{k: v for k, v in g.items() if k != "trace"}, "trace": json.loads(g["trace"]) if g["trace"] else None} for g in got]} if got else None
+        return {"run_id": run_id, "tasks": [{**{k: v for k, v in g.items() if k not in ("trace", "why")}, "why": json.loads(g["why"]) if g["why"] else None, "trace": json.loads(g["trace"]) if g["trace"] else None} for g in got]} if got else None
 
     # ---- telling other systems
     def finished_unsent(self):

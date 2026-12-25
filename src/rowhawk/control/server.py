@@ -103,7 +103,7 @@ ROUTES = [
     ("POST", "/v1/worker/waiting", "worker", "What could start now, without taking it: {connections}",
      lambda s, a, b: {"waiting": s.waiting(_names(b.get("connections"), "connections"))}),
     ("POST", "/v1/worker/tasks/{id}/heartbeat", "worker", "Still working: {lease}", lambda s, a, b: _held(s.heartbeat(a[0], b.get("lease")))),
-    ("POST", "/v1/worker/tasks/{id}/report", "worker", "Finished: {lease, status, rows, seconds, cost, watermark, message, sources, trace}", lambda s, a, b: _held(s.report(a[0], b.get("lease"), b))),
+    ("POST", "/v1/worker/tasks/{id}/report", "worker", "Finished: {lease, status, rows, seconds, cost, watermark, message, sources, trace, why}", lambda s, a, b: _held(s.report(a[0], b.get("lease"), b))),
 ]
 
 
@@ -124,7 +124,7 @@ SENDS = {        # what each call needs, so that customers can generate a client
     "POST /v1/worker/waiting": ({"connections": _list}, ["connections"]),
     "POST /v1/worker/tasks/{id}/heartbeat": ({"lease": _text}, ["lease"]),
     "POST /v1/worker/tasks/{id}/report": ({"lease": _text, "status": {"type": "string", "enum": ["OK", "FAILED"]}, "rows": {"type": "integer"}, "seconds": {"type": "number"},
-                                           "cost": {"type": "number"}, "watermark": _text, "message": _text, "sources": {"type": "object"}, "trace": {"type": "object"}}, ["lease", "status", "rows"]),
+                                           "cost": {"type": "number"}, "watermark": _text, "message": _text, "sources": {"type": "object"}, "trace": {"type": "object"}, "why": {"type": "object"}}, ["lease", "status", "rows"]),
 }
 
 

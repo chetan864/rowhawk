@@ -38,6 +38,11 @@ def load_config(text):
         raise ConfigError("[allow] needs read and write lists, for example read = [\"raw.*\"]")
     if not cons:
         raise ConfigError("Add at least one [connections.name]")
+    if cfg.get("pipehawk") is not None:
+        from .why import check
+        problem = check(cfg["pipehawk"])
+        if problem:
+            raise ConfigError(f"[pipehawk] {problem}")
     for name, c in cons.items():
         if c.get("type") not in KINDS:
             raise ConfigError(f"[connections.{name}] type must be one of: {', '.join(KINDS)}")
@@ -163,11 +168,19 @@ class Worker:
         result.cost = round(result.seconds / 3600 * price, 6)
         log.log(logging.INFO if result.status == "OK" else logging.ERROR, "%s %s rows=%s %s", task["pipeline_id"], result.status, result.rows, result.detail)
         if result.status != "LOST":
-            self._report(task, result, sources, engine.trace.report(p) if getattr(engine, "trace", None) and self.cfg.get("trace", True) is not False else None)
+            self._report(task, result, sources, engine.trace.report(p) if getattr(engine, "trace", None) and self.cfg.get("trace", True) is not False else None,
+                         self._why(result) if result.status == "FAILED" else None)
         return result
 
-    def _report(self, task, r, sources=None, trace=None):
-        body = {"status": r.status, "rows": r.rows, "watermark": r.watermark, "message": r.message, "seconds": r.seconds, "cost": r.cost, **({"sources": sources} if sources else {}), **({"trace": trace} if trace else {})}
+    def _why(self, r):
+        """Ask the customer's own PipeHawk what the error means. The error text stays on this side; only a general answer goes on."""
+        if not self.cfg.get("pipehawk") or not r.detail or r.detail == r.message:
+            return None                                      # RowHawk's own messages say already what to do
+        from .why import ask
+        return ask(self.cfg["pipehawk"], r.detail)
+
+    def _report(self, task, r, sources=None, trace=None, why=None):
+        body = {"status": r.status, "rows": r.rows, "watermark": r.watermark, "message": r.message, "seconds": r.seconds, "cost": r.cost, **({"sources": sources} if sources else {}), **({"trace": trace} if trace else {}), **({"why": why} if why else {})}
         for wait in (1, 4, 15, None):
             try:
                 if not self.client.report(task["task_id"], task["lease"], body):
@@ -175,7 +188,8 @@ class Worker:
                 return
             except Exception as e:
                 body.pop("sources", None)
-                body.pop("trace", None)                      # the result matters most: a report that is refused would load the rows twice
+                body.pop("trace", None)
+                body.pop("why", None)                        # the result matters most: a report that is refused would load the rows twice
                 if wait is None:
                     log.error("%s: could not report the result: %s", task["pipeline_id"], e)
                 else:

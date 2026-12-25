@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.8.0
+New: a link to PipeHawk. When a pipeline fails, your own PipeHawk can explain why and what to do, in `rowhawk runs`, the trace, Slack and the webhook. Optional, and the error text never leaves your side.
+
 ## 0.7.0
 For add-ons only; RowHawk works the same without any. An add-on can now recognise people with their own keys, check or hold a call before it happens, hear of each change, and answer web addresses of its own, such as for a company sign-in.
 

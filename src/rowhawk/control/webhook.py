@@ -35,7 +35,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def message(store, run_id):
     run = store.run(run_id)
-    keep = ("pipeline_id", "connection", "status", "rows", "seconds", "cost", "message")
+    keep = ("pipeline_id", "connection", "status", "rows", "seconds", "cost", "message", "why")
     return {"event": "run.finished", "run_id": run_id, "status": run["status"], "pipelines": [{k: t[k] for k in keep} for t in run["tasks"]]}
 
 
