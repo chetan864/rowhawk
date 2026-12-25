@@ -12,14 +12,48 @@ from ..spec import DELETED
 
 
 class Lake:
-    def __init__(self, spark, root="", raw_format="parquet", table_format="parquet", catalog=""):
+    def __init__(self, spark, root="", raw_format="parquet", table_format="parquet", catalog="", kms_key=""):
         self.spark, self.root, self.raw_format, self.iceberg = spark, root.rstrip("/"), raw_format, table_format == "iceberg"
-        self.catalog = catalog
+        self.catalog, self.kms = catalog, kms_key
+        if kms_key and self.root.startswith("s3"):
+            self._use_key(spark)
         self.df = None
         # Spark 3 turns a bad value into an empty one without a word. Fail instead, as the warehouses do.
         spark.conf.set("spark.sql.ansi.enabled", "true")
         # Without this, ${...} in a text value could read this machine's settings and passwords.
         spark.conf.set("spark.sql.variable.substitute", "false")
+
+    # ---- the customer's own encryption key
+    def _use_key(self, spark):
+        conf = spark._jsc.hadoopConfiguration()
+        for k, v in {"fs.s3a.encryption.algorithm": "SSE-KMS", "fs.s3a.encryption.key": self.kms,                             # Hadoop's own S3 driver
+                     "fs.s3a.server-side-encryption-algorithm": "SSE-KMS", "fs.s3a.server-side-encryption.key": self.kms,     # the same, before 3.3.2
+                     "fs.s3.enableServerSideEncryption": "true", "fs.s3.serverSideEncryption.kms.keyId": self.kms,             # Glue and EMR
+                     "fs.s3.impl.disable.cache": "true", "fs.s3a.impl.disable.cache": "true"}.items():                        # a driver that is already open would not see the key
+            conf.set(k, v)
+        if self.iceberg and self.catalog:
+            for k, v in {"s3.sse.type": "kms", "s3.sse.key": self.kms}.items():
+                spark.conf.set(f"spark.sql.catalog.{self.catalog}.{k}", v)
+
+    def _key_of(self, path):
+        """The key that a stored file really has, asked from the cloud itself."""
+        bucket, _, name = path.split("://", 1)[1].partition("/")
+        if path.startswith("s3"):
+            import boto3
+            return boto3.client("s3").head_object(Bucket=bucket, Key=name).get("SSEKMSKeyId") or ""
+        from google.cloud import storage
+        return (storage.Client().bucket(bucket).get_blob(name).kms_key_name or "").split("/cryptoKeyVersions/")[0]
+
+    def _check_key(self, paths, done):
+        """Don't trust the settings: look at what was written. A driver that doesn't know them would say nothing."""
+        for path in paths if self.kms else []:
+            if self._key_of(path) != self.kms:
+                how = "Set this key as the bucket's default key" + (" (Google's Spark driver takes it only from there)" if path.startswith("gs") else "")
+                raise ValueError(f"The new files don't have this connection's kms_key. {how}. {done}")
+
+    def _files(self, folder):
+        fs, path = self._fs(folder)
+        return [str(f.getPath()) for f in fs.listStatus(path) if f.getPath().getName().startswith("part-")]
 
     # ---- where tables live
     def _folder(self, table):
@@ -107,6 +141,8 @@ class Lake:
             rows = before.select(*p.names).unionByName(rows)
         version = f"v_{uuid.uuid4().hex}"
         rows.write.parquet(f"{self._folder(p.target)}/{version}")
+        if self.kms:
+            self._check_key(self._files(f"{self._folder(p.target)}/{version}"), "Readers still see the old table; the new files are not in use")
         fs, path = self._fs(self._folder(p.target) + "/current.json")
         stream = fs.create(path, True)
         stream.write(bytearray(json.dumps({"version": version, **({"mark": mark, "id": p.fingerprint} if mark else {})}), "utf-8"))
@@ -117,13 +153,18 @@ class Lake:
         if not self.spark.catalog.tableExists(name):
             self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {name.rsplit('.', 1)[0]}")
             new = rows.writeTo(name).using("iceberg")
-            return (new.tableProperty(f"rowhawk.{p.fingerprint}", mark) if mark else new).create()
-        if p.load == "append":
-            return rows.writeTo(name).option(f"snapshot-property.rowhawk.{p.fingerprint}", mark).append()        # saved together with the rows
-        if p.load == "full":
+            (new.tableProperty(f"rowhawk.{p.fingerprint}", mark) if mark else new).create()
+        elif p.load == "append":
+            rows.writeTo(name).option(f"snapshot-property.rowhawk.{p.fingerprint}", mark).append()        # saved together with the rows
+        elif p.load == "full":
             from pyspark.sql.functions import lit
-            return rows.writeTo(name).overwrite(lit(True))
-        self.spark.sql(sqlgen.merge_sql(p, name, staged))
+            rows.writeTo(name).overwrite(lit(True))
+        else:
+            self.spark.sql(sqlgen.merge_sql(p, name, staged))
+        if self.kms:
+            new = self.spark.sql(f"SELECT data_file.file_path FROM {name}.entries WHERE status = 1 "
+                                 f"AND snapshot_id = (SELECT snapshot_id FROM {name}.snapshots ORDER BY committed_at DESC LIMIT 1)").collect()
+            self._check_key([r[0] for r in new], "The rows are in the table, so fix the key and rewrite these files")
 
     def close(self):
         if self.df is not None:

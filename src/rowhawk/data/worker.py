@@ -18,6 +18,12 @@ KINDS = ("duckdb", "postgres", "redshift", "snowflake", "bigquery", "spark")
 SECRET = re.compile(r"pass|secret|token|private_key(?!_file)|credential", re.I)
 
 
+GOOGLE_KEY = re.compile(r"projects/[a-z0-9:.-]+/locations/[a-z0-9-]+/keyRings/[\w-]+/cryptoKeys/[\w-]+")
+AWS_KEY = re.compile(r"arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:key/[\w-]+")
+ELSEWHERE = {"snowflake": "Snowflake uses your key for the whole account (Tri-Secret Secure)", "redshift": "Redshift uses your key for the whole cluster or workgroup",
+             "postgres": "Your database service uses your key for the whole database", "duckdb": "Put the DuckDB file on a disk that is encrypted with your key"}
+
+
 class ConfigError(ValueError):
     pass
 
@@ -43,10 +49,28 @@ def load_config(text):
         price = c.get("price_per_hour", 0)
         if isinstance(price, bool) or not isinstance(price, (int, float)) or not 0 <= price < 100000:
             raise ConfigError(f"[connections.{name}] price_per_hour must be a number, for example 0.88")
+        if "kms_key" in c:
+            problem = check_key(c)
+            if problem:
+                raise ConfigError(f"[connections.{name}] kms_key: {problem}")
         for k, v in c.items():
             if SECRET.search(k) and not str(v).startswith("env:"):
                 raise ConfigError(f"[connections.{name}] {k}: don't write secrets in this file. Use {k} = \"env:MY_VARIABLE\"")
     return cfg
+
+
+def check_key(c):
+    """The customer's own encryption key, by name. Returns what is wrong, in words, or nothing."""
+    key, kind, root = str(c["kms_key"]), c["type"], str(c.get("root", ""))
+    if kind in ELSEWHERE:
+        return f"{ELSEWHERE[kind]}, so set it there and take this line out"
+    if kind == "bigquery" or root.startswith("gs://"):
+        return "" if GOOGLE_KEY.fullmatch(key) else "write the key's full name: projects/P/locations/L/keyRings/R/cryptoKeys/K"
+    if root.startswith(("s3://", "s3a://")):
+        return "" if AWS_KEY.fullmatch(key) else "write the key's ARN: arn:aws:kms:REGION:ACCOUNT:key/ID. An alias doesn't work, because RowHawk checks the files afterwards"
+    if root.startswith("abfs"):
+        return "Azure uses your key for the whole storage account or container (encryption scope), so set it there and take this line out"
+    return "this works with BigQuery, and with Spark when root starts with s3:// or gs://"
 
 
 def settings(c):

@@ -88,22 +88,28 @@ def stage_name(p, dialect):
     return f"{p.target.split('.')[0]}.{name}" if dialect in ("snowflake", "bigquery") else name
 
 
-def stage_sql(p, dialect, since=None, until=None):
+def _key(kms, more=""):
+    """BigQuery's options for a table that uses the customer's own key. The key's name was checked when the settings were read."""
+    options = ", ".join(x for x in (more, f"kms_key_name = '{kms}'" if kms else "") if x)
+    return f" OPTIONS ({options})" if options else ""
+
+
+def stage_sql(p, dialect, since=None, until=None, kms=""):
     name, body = stage_name(p, dialect), select_sql(p, dialect, since=since, until=until)
     if dialect == "bigquery":        # a temporary table would need a session; this one deletes itself after a day
-        return [f"CREATE OR REPLACE TABLE {name} OPTIONS (expiration_timestamp = TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 DAY)) AS\n{body}"]
+        return [f"CREATE OR REPLACE TABLE {name}{_key(kms, 'expiration_timestamp = TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 DAY)')} AS\n{body}"]
     if dialect == "snowflake":
         return [f"CREATE OR REPLACE TEMPORARY TABLE {name} AS\n{body}"]
     return [f"DROP TABLE IF EXISTS {name}", f"CREATE TEMP TABLE {name} AS\n{body}"]
 
 
-def create_sql(p, dialect):
+def create_sql(p, dialect, kms=""):
     staged, cols = stage_name(p, dialect), ", ".join(p.names)
     empty = f"SELECT {cols} FROM {staged} WHERE 1 = 0"
     if dialect == "redshift":        # Redshift has no CREATE TABLE IF NOT EXISTS ... AS
         return [f"DROP TABLE IF EXISTS {staged}_shape", f"CREATE TEMP TABLE {staged}_shape AS {empty}",
                 f"CREATE TABLE IF NOT EXISTS {p.target} (LIKE {staged}_shape)"]
-    return [f"CREATE TABLE IF NOT EXISTS {p.target} AS {empty}"]
+    return [f"CREATE TABLE IF NOT EXISTS {p.target}{_key(kms)} AS {empty}"]
 
 
 def merge_sql(p, target, staged):
@@ -120,8 +126,8 @@ def mark_table(p):
     return f"{p.target.split('.')[0]}.rowhawk_mark_{p.fingerprint}"
 
 
-def create_mark_sql(p, dialect):
-    return f"CREATE TABLE IF NOT EXISTS {mark_table(p)} (mark {'STRING' if dialect == 'bigquery' else 'VARCHAR(64)'})"
+def create_mark_sql(p, dialect, kms=""):
+    return f"CREATE TABLE IF NOT EXISTS {mark_table(p)} (mark {'STRING' if dialect == 'bigquery' else 'VARCHAR(64)'}){_key(kms)}"
 
 
 def load_sql(p, dialect, mark=None):

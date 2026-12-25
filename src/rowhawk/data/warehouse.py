@@ -3,6 +3,8 @@ from .. import sqlgen
 
 
 class Warehouse:
+    kms = ""                                                 # only BigQuery takes a key for each table
+
     def __init__(self, con, dialect):
         self.con, self.dialect = con, dialect
 
@@ -19,7 +21,7 @@ class Warehouse:
         return str(value) if value is not None else None
 
     def stage(self, p, since, until):
-        for sql in sqlgen.stage_sql(p, self.dialect, since, until):
+        for sql in sqlgen.stage_sql(p, self.dialect, since, until, self.kms):
             self.run(sql)
         return self.one(f"SELECT COUNT(*) FROM {sqlgen.stage_name(p, self.dialect)}")
 
@@ -61,14 +63,24 @@ class Warehouse:
 class BigQuery(Warehouse):
     """BigQuery has no open connection, so the transaction goes in one script. If a step fails, all of it is undone."""
 
-    def __init__(self, client):
-        self.con, self.dialect = client, "bigquery"
+    def __init__(self, client, kms=""):
+        self.con, self.dialect, self.kms = client, "bigquery", kms
 
     def run(self, sql):
         return self.con.query(sql).result()
 
     def one(self, sql):
-        return next(iter(self.run(sql)))[0]
+        if not self.kms:
+            return next(iter(self.run(sql)))[0]
+        from google.cloud import bigquery                    # BigQuery keeps each answer in a hidden table for a day, so that needs the key too
+        cfg = bigquery.QueryJobConfig(destination_encryption_configuration=bigquery.EncryptionConfiguration(kms_key_name=self.kms))
+        return next(iter(self.con.query(sql, job_config=cfg).result()))[0]
+
+    def _uses_key(self, name):
+        """A table that was made earlier keeps the key it has. So look, and stop before any row goes in with the wrong one."""
+        got = getattr(self.con.get_table(name).encryption_configuration, "kms_key_name", None) or ""
+        if self.kms and got.split("/cryptoKeyVersions/")[0] != self.kms:
+            raise ValueError(f"{name} isn't encrypted with this connection's kms_key, so nothing was loaded. To change it, run: bq cp -f --destination_kms_key KEY {name} {name}")
 
     def columns(self, table):
         return {f.name.lower(): str(f.field_type).lower() for f in self.con.get_table(table).schema}
@@ -89,10 +101,12 @@ class BigQuery(Warehouse):
         except Exception as e:
             if getattr(e, "code", None) != 404:
                 raise
-            for sql in sqlgen.create_sql(p, "bigquery"):
+            for sql in sqlgen.create_sql(p, "bigquery", self.kms):
                 self.run(sql)
         if mark:
-            self.run(sqlgen.create_mark_sql(p, "bigquery"))
+            self.run(sqlgen.create_mark_sql(p, "bigquery", self.kms))
+        for name in [p.target] + ([sqlgen.mark_table(p)] if mark else []) if self.kms else []:
+            self._uses_key(name)
         self.run(";\n".join(["BEGIN TRANSACTION", *sqlgen.load_sql(p, "bigquery", mark), "COMMIT TRANSACTION"]) + ";")
         self.run(f"DROP TABLE IF EXISTS {sqlgen.stage_name(p, 'bigquery')}")
 
@@ -139,5 +153,6 @@ def connect(kind, s):
     if kind == "snowflake":
         return Warehouse(_need("snowflake.connector", "snowflake").connect(autocommit=True, **s), "snowflake")
     if kind == "bigquery":
-        return BigQuery(_need("google.cloud.bigquery", "bigquery").Client(**s))
+        kms = s.pop("kms_key", "")
+        return BigQuery(_need("google.cloud.bigquery", "bigquery").Client(**s), kms)
     raise SystemExit(f"Unknown connection type: {kind}")

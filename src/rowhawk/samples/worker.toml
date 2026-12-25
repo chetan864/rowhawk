@@ -24,6 +24,7 @@ price_per_hour = 0            # look up your provider's price; RowHawk uses it t
 # type = "bigquery"           # sign-in comes from Google's own default credentials
 # project = "my-project"
 # location = "asia-south1"
+# kms_key = "projects/P/locations/asia-south1/keyRings/R/cryptoKeys/K"     # optional: your own key, for each table RowHawk makes
 
 # [connections.redshift]
 # type = "redshift"
@@ -38,6 +39,7 @@ price_per_hour = 0            # look up your provider's price; RowHawk uses it t
 # raw_format = "parquet"
 # table_format = "parquet"    # "iceberg" for big tables
 # price_per_hour = 0.88
+# kms_key = "arn:aws:kms:ap-south-1:111122223333:key/..."     # optional: your own key (SSE-KMS) for each file RowHawk writes
 #
 # Let "rowhawk launcher" start your own cloud's job when work is waiting. Pick one type:
 # [connections.lake.launch]

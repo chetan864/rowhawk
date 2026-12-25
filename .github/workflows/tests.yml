@@ -49,3 +49,25 @@ jobs:
       - run: pip install -e ".[duckdb]" pytest
       - run: rowhawk demo
       - run: pytest -q -k "(not engines and not spark) or duckdb"
+
+  s3-keys:
+    name: SSE-KMS (Spark's S3 driver, stand-in for S3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: "17"}
+      - run: pip install -e . "pyspark==3.5.*" "moto[server]" boto3 pytest
+      - run: |
+          moto_server -p 5555 >/dev/null 2>&1 &
+          sleep 3
+          pytest -q --tb=short tests/test_keys.py
+        env:
+          ROWHAWK_TEST_S3: "org.apache.hadoop:hadoop-aws:3.3.4,org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.10.0"
+          AWS_ENDPOINT_URL: http://127.0.0.1:5555
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: us-east-1
