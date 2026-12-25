@@ -35,7 +35,8 @@ def load():
 
 
 def _say(name, e):
-    print(f"The add-on '{name}' could not start: {type(e).__name__ if isinstance(e, BaseException) else "Error"}: {e}", file=sys.stderr)
+    kind = type(e).__name__ + ": " if isinstance(e, BaseException) else ""
+    print(f"The add-on '{name}' could not start: {kind}{e}", file=sys.stderr)
 
 
 def ask(plug, hook, *args):

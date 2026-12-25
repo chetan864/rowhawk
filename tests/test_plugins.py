@@ -250,3 +250,15 @@ def test_people_can_sign_in_through_an_add_on():
         assert r.status == 302 and r.headers["Location"] == "/x?a=1"
     finally:
         srv.shutdown()
+
+
+def test_a_wrong_setting_of_an_add_on_stops_the_start(monkeypatch):
+    """Without this, a typing mistake would start the control plane without the add-on's checks, and nobody would notice."""
+    class Plug:
+        @staticmethod
+        def control(store, env):
+            raise SystemExit("fix this setting")
+    with pytest.raises(SystemExit, match="fix this setting"):
+        plugins.ask(Plug, "control", None, None)
+    Plug.commands = staticmethod(lambda add: (_ for _ in ()).throw(SystemExit("no")))
+    assert plugins.ask(Plug, "commands", None) is None
