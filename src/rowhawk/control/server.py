@@ -99,9 +99,12 @@ ROUTES = [
     ("POST", "/v1/worker/waiting", "worker", "What could start now, without taking it: {connections}",
      lambda s, a, b: {"waiting": s.waiting(_names(b.get("connections"), "connections"))}),
     ("POST", "/v1/worker/tasks/{id}/heartbeat", "worker", "Still working: {lease}", lambda s, a, b: _held(s.heartbeat(a[0], b.get("lease")))),
-    ("POST", "/v1/worker/tasks/{id}/report", "worker", "Finished: {lease, status, rows, seconds, cost, watermark, message}", lambda s, a, b: _held(s.report(a[0], b.get("lease"), b))),
+    ("POST", "/v1/worker/tasks/{id}/report", "worker", "Finished: {lease, status, rows, seconds, cost, watermark, message, sources}", lambda s, a, b: _held(s.report(a[0], b.get("lease"), b))),
 ]
-COMPILED = [(m, re.compile(re.sub(r"\{id\}", r"([A-Za-z0-9_]{1,100})", p) + r"\Z"), role, fn) for m, p, role, _, fn in ROUTES]
+
+
+def compiled(routes):
+    return [(m, re.compile(re.sub(r"\{id\}", r"([A-Za-z0-9_]{1,100})", p) + r"\Z"), role, fn) for m, p, role, _, fn in routes]
 
 
 _text, _list = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
@@ -117,25 +120,25 @@ SENDS = {        # what each call needs, so that customers can generate a client
     "POST /v1/worker/waiting": ({"connections": _list}, ["connections"]),
     "POST /v1/worker/tasks/{id}/heartbeat": ({"lease": _text}, ["lease"]),
     "POST /v1/worker/tasks/{id}/report": ({"lease": _text, "status": {"type": "string", "enum": ["OK", "FAILED"]}, "rows": {"type": "integer"}, "seconds": {"type": "number"},
-                                           "cost": {"type": "number"}, "watermark": _text, "message": _text}, ["lease", "status", "rows"]),
+                                           "cost": {"type": "number"}, "watermark": _text, "message": _text, "sources": {"type": "object"}}, ["lease", "status", "rows"]),
 }
 
 
-def openapi():
+def openapi(routes=ROUTES, sends=SENDS):
     paths = {}
-    for m, p, role, about, _ in ROUTES:
+    for m, p, role, about, _ in routes:
         op = {"summary": about, "operationId": m.lower() + "_" + re.sub(r"[^a-z]+", "_", p[4:].replace("{id}", "one")).strip("_"), "security": [{role: []}], "responses": {"200": {"description": "OK"}, "400": {"description": "The request needs a fix"}, "401": {"description": "Wrong or missing token"}}}
         if "{id}" in p:
             op["parameters"] = [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}]
         if m != "GET":
-            fields, need = SENDS[f"{m} {p}"]
+            fields, need = sends[f"{m} {p}"]
             op["requestBody"] = {"required": bool(need), "content": {"application/json": {"schema": {"type": "object", "properties": fields, **({"required": need} if need else {})}}}}
         paths.setdefault(p, {})[m.lower()] = op
     return {"openapi": "3.0.3", "info": {"title": "RowHawk control plane", "version": __version__}, "paths": paths,
             "components": {"securitySchemes": {r: {"type": "http", "scheme": "bearer"} for r in ("admin", "worker", "agent")}}}
 
 
-def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, agent="", agent_may_run=False, slack_secret="", slack_users=(), alerts=None):
+def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, agent="", agent_may_run=False, slack_secret="", slack_users=(), alerts=None, extensions=()):
     if len(admin or "") < 24 or len(worker or "") < 24 or admin == worker:
         raise SystemExit("Set ROWHAWK_ADMIN_TOKEN and ROWHAWK_WORKER_TOKEN to two different values of 24 or more characters. 'rowhawk token' makes one")
     tokens = {"admin": admin.encode(), "worker": worker.encode()}
@@ -146,6 +149,11 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
     if slack_secret and not slack_users:
         raise SystemExit("Set ROWHAWK_SLACK_USERS to the Slack member IDs that may use RowHawk, for example U012AB3CD,U045EF6GH")
     once = connect.Once()
+    routes, sends, pages = [*ROUTES, *(r for e in extensions for r in e.routes)], dict(SENDS), {}
+    for e in extensions:
+        sends.update(e.sends)
+        pages.update(e.pages)
+    calls = compiled(routes)
     store.agent_may_run, store.agent_limit, store.alerts = agent_may_run, connect.Limit(), alerts
 
     class Handler(BaseHTTPRequestHandler):
@@ -164,7 +172,7 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
             if self.command == "GET" and path == "/v1/health":
                 return {"ok": True, "version": __version__}
             if self.command == "GET" and path == "/openapi.json":
-                return openapi()
+                return openapi(routes, sends)
             if self.command == "POST" and path == "/v1/slack" and slack_secret:
                 raw = self._raw(20_000)
                 if not connect.slack_ok(slack_secret, self.headers.get("X-Slack-Request-Timestamp"), self.headers.get("X-Slack-Signature"), raw):
@@ -176,7 +184,7 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
             roles = [r for r, t in tokens.items() if hmac.compare_digest(given, t)]
             if not roles:
                 raise Refused(401, "Wrong or missing token")
-            for method, pattern, role, fn in COMPILED:
+            for method, pattern, role, fn in calls:
                 m = pattern.match(path)
                 if m and method == self.command:
                     if role not in roles:
@@ -204,8 +212,19 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
                 raise Refused(400, "Send a JSON object")
             return body
 
+        def _page(self, html, policy):
+            data = html.encode()
+            self.send_response(200)
+            for k, v in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
+                         ("Content-Security-Policy", policy), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer")):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
         def _go(self):
             try:
+                if self.command == "GET" and self.path.split("?")[0] in pages:
+                    return self._page(*pages[self.path.split("?")[0]])
                 self._send(200, self._answer())
             except Refused as e:
                 self.close_connection = True
@@ -225,4 +244,7 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
 
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads, srv.store = True, store
+    for e in extensions:
+        if e.start:
+            e.start()
     return srv

@@ -26,6 +26,12 @@ class Warehouse:
     def check(self, p, kind, value):
         return self.one(sqlgen.check_sql(p, kind, value, sqlgen.stage_name(p, self.dialect)))
 
+    def columns(self, table):
+        """Names and types only, so nothing here is data."""
+        schema, name = table.lower().split(".")             # both were checked when the row was read
+        got = self.run(f"SELECT LOWER(column_name), data_type FROM information_schema.columns WHERE LOWER(table_schema) = '{schema}' AND LOWER(table_name) = '{name}'").fetchall()
+        return {c: str(t).lower() for c, t in got}
+
     def load(self, p):
         for sql in sqlgen.create_sql(p, self.dialect):
             self.run(sql)
@@ -56,6 +62,9 @@ class BigQuery(Warehouse):
 
     def one(self, sql):
         return next(iter(self.run(sql)))[0]
+
+    def columns(self, table):
+        return {f.name.lower(): str(f.field_type).lower() for f in self.con.get_table(table).schema}
 
     def load(self, p):
         try:

@@ -42,6 +42,17 @@ def start_of_next_run(p, newest, since, now=lambda: dt.datetime.now(dt.timezone.
     return max(safe, since or ""), "A row in the source is dated in the future. Please check it"
 
 
+def describe(p, engine, most=500):
+    """The column names and types of each source, for spotting a source that changed. A problem here never stops a load."""
+    out = {}
+    for t in sorted(set(p.sources.values())):
+        try:
+            out[t] = dict(sorted(engine.columns(t).items())[:most])
+        except Exception:
+            out[t] = {}
+    return out
+
+
 def run_pipeline(p, engine, since=None, before_load=lambda: None):
     rows = 0
     try:

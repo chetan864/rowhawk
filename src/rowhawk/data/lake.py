@@ -61,6 +61,9 @@ class Lake:
         for t in set(p.sources.values()):
             self.read(t).createOrReplaceTempView(self._view(t))
 
+    def columns(self, table):
+        return {c.lower(): t for c, t in self.read(table).dtypes}
+
     def newest(self, p):
         self._views(p)
         # as text, so Spark's own time zone is used when it is read back

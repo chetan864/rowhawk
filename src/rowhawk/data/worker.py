@@ -11,7 +11,7 @@ import time
 import tomllib
 
 from ..spec import parse_row
-from .engine import LostTask, Result, run_pipeline
+from .engine import LostTask, Result, describe, run_pipeline
 
 log = logging.getLogger("rowhawk.data")
 KINDS = ("duckdb", "postgres", "redshift", "snowflake", "bigquery", "spark")
@@ -111,7 +111,7 @@ class Worker:
             if lost.is_set():
                 raise LostTask("The control plane gave this task up, so nothing was loaded")
 
-        engine, began = None, time.monotonic()
+        engine, sources, began = None, None, time.monotonic()
         threading.Thread(target=beats, daemon=True).start()
         try:
             p = parse_row(task["row"])                       # never trust a row just because it came from the control plane
@@ -120,6 +120,7 @@ class Worker:
                 result = Result("FAILED", message=refused, detail=refused)
             else:
                 engine = self.engine(p.connection)
+                sources = describe(p, engine) if task.get("describe") else None      # first, so a load that breaks still says what changed
                 result = run_pipeline(p, engine, task.get("since"), before_load)
         except (Exception, SystemExit) as e:
             result = Result("FAILED", message=f"{type(e).__name__}. The full message is in the data plane's log", detail=f"{type(e).__name__}: {e}")
@@ -135,11 +136,11 @@ class Worker:
         result.cost = round(result.seconds / 3600 * price, 6)
         log.log(logging.INFO if result.status == "OK" else logging.ERROR, "%s %s rows=%s %s", task["pipeline_id"], result.status, result.rows, result.detail)
         if result.status != "LOST":
-            self._report(task, result)
+            self._report(task, result, sources)
         return result
 
-    def _report(self, task, r):
-        body = {"status": r.status, "rows": r.rows, "watermark": r.watermark, "message": r.message, "seconds": r.seconds, "cost": r.cost}
+    def _report(self, task, r, sources=None):
+        body = {"status": r.status, "rows": r.rows, "watermark": r.watermark, "message": r.message, "seconds": r.seconds, "cost": r.cost, **({"sources": sources} if sources else {})}
         for wait in (1, 4, 15, None):
             try:
                 if not self.client.report(task["task_id"], task["lease"], body):

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+- Add-ons can add calls, pages and commands (`rowhawk.plugins`). RowHawk works the same without any.
+- If an add-on asks for it, the data plane also reports the column names and types of the sources. Never rows.
+
 ## 0.4.1
 Important security and data fixes. Please don't use 0.4.0 or older. Found by our AI test agent before release.
 - A control row could read tables outside its sources, or settings of the machine. Now only listed expressions are allowed.

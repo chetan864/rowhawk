@@ -135,6 +135,7 @@ def cmd_run(a):
 
 
 def cmd_serve(a):
+    from . import plugins
     from .control.server import make_server
     from .control.store import Store
     env = lambda k: os.environ.get("ROWHAWK_" + k, "").strip()
@@ -142,13 +143,17 @@ def cmd_serve(a):
     if env("SLACK_ALERT_URL"):
         from .control.connect import Alerts
         alerts = Alerts(env("SLACK_ALERT_URL"), env("SLACK_ALERT_ONLY_FAILURES").lower() == "yes")
-    srv = make_server(Store(a.db), env("ADMIN_TOKEN"), env("WORKER_TOKEN"), a.host, a.port, agent=env("AGENT_TOKEN"), agent_may_run=env("AGENT_MAY_RUN").lower() == "yes",
-                      slack_secret=env("SLACK_SIGNING_SECRET"), slack_users=[u.strip() for u in env("SLACK_USERS").split(",") if u.strip()], alerts=alerts)
+    store = Store(a.db)
+    extensions = [e for p in plugins.load() if hasattr(p, "control") for e in [p.control(store, env)] if e]
+    srv = make_server(store, env("ADMIN_TOKEN"), env("WORKER_TOKEN"), a.host, a.port, agent=env("AGENT_TOKEN"), agent_may_run=env("AGENT_MAY_RUN").lower() == "yes",
+                      slack_secret=env("SLACK_SIGNING_SECRET"), slack_users=[u.strip() for u in env("SLACK_USERS").split(",") if u.strip()], alerts=alerts, extensions=extensions)
     if os.environ.get("ROWHAWK_WEBHOOK_URL"):
         from .control.webhook import start
         start(srv.store, os.environ["ROWHAWK_WEBHOOK_URL"], os.environ.get("ROWHAWK_WEBHOOK_SECRET"))
         print("Finished runs are sent to ROWHAWK_WEBHOOK_URL")
     print(f"Control plane at http://{a.host}:{srv.server_port} (press Ctrl+C to stop)")
+    for page in (p for e in extensions for p in e.pages):
+        print(f"Open http://{'127.0.0.1' if a.host in ('0.0.0.0', '::') else a.host}:{srv.server_port}{page} in your browser")
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         print("Other computers can reach it now. Put it behind HTTPS, because tokens travel with each call")
     try:
@@ -326,6 +331,10 @@ def main(argv=None):
     s.add_argument("--schema", default="", help="for import: the schema of tables that have none in their name")
     add("mcp", cmd_mcp, "Let an AI agent ask questions, with the agent token (Model Context Protocol)")
     add("token", cmd_token, "Make a random token")
+    from . import plugins
+    for plug in plugins.load():
+        if hasattr(plug, "commands"):
+            plug.commands(add)
     for name in ("push", "trigger", "runs", "costs", "budget", "govern", "mcp"):
         sub.choices[name].add_argument("--url", help="the control plane's address (or set ROWHAWK_URL)")
     for name in ("push", "budget", "govern"):

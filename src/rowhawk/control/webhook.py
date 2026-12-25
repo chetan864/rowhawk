@@ -55,7 +55,7 @@ def send(url, secret, body, sleep=time.sleep):
                 break                    # asking again won't help
         except Exception as e:
             last = type(e).__name__
-    log.error("Run %s was not delivered: %s", body["run_id"], last)
+    log.error("Run %s was not delivered: %s", body.get("run_id", body["event"]), last)
     return f"not sent: {last}"
 
 

@@ -1,6 +1,7 @@
 """The control plane's memory: every version of every row, and every run. SQLite, one file."""
 import datetime as dt
 import json
+import logging
 import secrets
 import sqlite3
 import threading
@@ -11,6 +12,7 @@ from .. import govern
 from ..spec import FIELDS, MOMENT, ControlError, check_set, parse_all, parse_row
 
 LEASE_SECONDS = 120
+log = logging.getLogger("rowhawk.control")
 
 
 def now():
@@ -24,6 +26,7 @@ class Store:
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.agent_may_run, self.agent_limit, self.alerts, self._ended = False, None, None, []
+        self.want_sources, self.watchers = False, []           # for add-ons: ask workers for source columns, and hear of every result
         self.lock, self.lease_seconds, self.clock = threading.RLock(), lease_seconds, clock
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS pipelines (id TEXT, version INT, row TEXT, changed_by TEXT, changed_at TEXT, PRIMARY KEY (id, version));
@@ -56,6 +59,8 @@ class Store:
     def _all(self, sql, *args):
         with self.lock:
             return [dict(r) for r in self.db.execute(sql, args)]
+
+    tx, query = _tx, _all                                    # the names that add-ons use
 
     # ---- the control table
     def pipelines(self):
@@ -230,7 +235,7 @@ class Store:
             db.execute("UPDATE tasks SET status = 'RUNNING', worker = ?, lease = ?, lease_until = ?, since = ?, started_at = ? WHERE task_id = ?",
                        (worker, lease, self.clock() + self.lease_seconds, since, now(), t["task_id"]))
             return {"task": {"task_id": t["task_id"], "run_id": t["run_id"], "pipeline_id": t["pipeline_id"], "row": row, "since": since,
-                             "lease": lease, "lease_seconds": self.lease_seconds}, "waiting": self._count(db, connections)}
+                             "lease": lease, "lease_seconds": self.lease_seconds, "describe": self.want_sources}, "waiting": self._count(db, connections)}
 
     def _held(self, db, task_id, lease):
         self._expire(db)
@@ -254,12 +259,22 @@ class Store:
             raise ControlError("a report needs a status (OK or FAILED) and a row count")
         if mark and not MOMENT.match(mark):
             raise ControlError("the watermark must be a date or a time")
+        sources = body.get("sources") or {}
+        if not isinstance(sources, dict) or len(sources) > 50 or not all(isinstance(t, dict) and len(t) <= 500 and all(isinstance(v, str) for v in t.values()) for t in sources.values()):
+            raise ControlError("sources must be {table: {column: type}}")
+        sources = {t[:200]: {c[:200]: v[:100] for c, v in cols.items()} for t, cols in sources.items()}
         with self._tx() as db:
             t = self._held(db, task_id, lease)
             if not t:
                 return False
             self._finish(db, t, status, rows, mark if status == "OK" else "", message[:300], seconds, cost)
-            return True
+        result = {"pipeline_id": t["pipeline_id"], "connection": t["connection"], "fingerprint": t["fingerprint"], "status": status, "rows": rows, "message": message[:300], "sources": sources}
+        for watcher in self.watchers:
+            try:
+                watcher(result)
+            except Exception as e:                           # an add-on's problem is not the pipeline's problem
+                log.error("Add-on: %s: %s", type(e).__name__, e)
+        return True
 
     def runs(self, limit=50):
         return self._all("SELECT run_id, MIN(created_at) AS created_at, COUNT(*) AS pipelines, SUM(status = 'OK') AS ok, SUM(status = 'FAILED') AS failed, "
