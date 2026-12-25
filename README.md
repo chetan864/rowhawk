@@ -89,6 +89,35 @@ Functions you can use: SUM, COUNT, AVG, MIN, MAX, COALESCE, UPPER, LOWER, TRIM, 
 
 One row works inside one connection. To join Snowflake data with BigQuery data, bring both into one place first.
 
+## Connect it to your cloud, both ways
+
+```
+ YOUR SYSTEMS  --- start a run, change a row, read results --->  RowHawk's API
+ YOUR SYSTEMS  <-- "run finished" (signed message) ------------  RowHawk's control plane
+ YOUR CLOUD'S API  <-- start the job ----  RowHawk's launcher (runs in your cloud, with your sign-in)
+```
+
+**Your systems call RowHawk.** Anything that can send an HTTPS request can use the API: AWS EventBridge or Lambda, Google Cloud Scheduler, Azure Logic Apps, Airflow. Examples are in `deploy/connect/`. `/openapi.json` on your control plane describes every call, so you can generate a client in your own language.
+
+**RowHawk calls your cloud.** `rowhawk launcher` looks for waiting work and starts your job through your cloud's API, so no machine runs idle. It is part of the data plane: it runs in your cloud with your own sign-in, and the control plane never gets a cloud key.
+
+| Your cloud | `type` in worker.toml | Extra package | Tested |
+|---|---|---|---|
+| AWS | `aws-glue` | `boto3` | With Amazon's library and a stand-in for AWS |
+| Google Cloud | `gcp-dataproc` | `google-cloud-dataproc` | The request is checked with Google's library. Not sent to Google yet |
+| Databricks (AWS, Azure, Google) | `databricks` | none | Against a local stand-in |
+| Azure | `azure-data-factory` | `azure-identity azure-mgmt-datafactory` | The request is checked with Microsoft's library. Not sent to Azure yet |
+| Anything else | `http` | none | Yes |
+
+```
+rowhawk launcher --config worker.toml           # keeps looking
+rowhawk launcher --config worker.toml --once    # looks once: for a schedule
+```
+
+It starts one job for each run and connection. It starts nothing for work that waits on an earlier step or is over budget.
+
+**RowHawk tells your systems.** Set `ROWHAWK_WEBHOOK_URL` and `ROWHAWK_WEBHOOK_SECRET` before `rowhawk serve`. Each finished run is sent as a signed message with names, counts and results, never rows. Check the signature, and ignore a `run_id` you have already seen, because a message can arrive twice.
+
 ## Keep the cost down
 
 Cloud services cost money. Before the first run, look up your provider's price for the service you use, put it in `worker.toml` as `price_per_hour`, and set a budget alert with the provider.

@@ -9,6 +9,12 @@ Parameters:
     Default: 5
     MinValue: 1
     Description: You get an email at 50%, 80% and 100% of this amount. It is an alert, not a hard stop
+  TokenSecretArn:
+    Type: String
+    Default: ""
+    Description: Only for data-plane mode. The Secrets Manager secret that holds the RowHawk worker token
+Conditions:
+  HasToken: !Not [!Equals [!Ref TokenSecretArn, ""]]
 Resources:
   Budget:
     Type: AWS::Budgets::Budget
@@ -51,6 +57,15 @@ Resources:
               - {Effect: Allow, Action: [s3:ListBucket, s3:GetBucketLocation], Resource: !GetAtt Bucket.Arn}
               - {Effect: Allow, Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents], Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*"}
               - {Effect: Allow, Action: cloudwatch:PutMetricData, Resource: "*", Condition: {StringEquals: {"cloudwatch:namespace": Glue}}}
+  TokenPolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasToken
+    Properties:
+      PolicyName: read-token
+      Roles: [!Ref Role]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Action: secretsmanager:GetSecretValue, Resource: !Ref TokenSecretArn}]
   Job:
     Type: AWS::Glue::Job
     DependsOn: Budget
@@ -65,7 +80,7 @@ Resources:
       ExecutionProperty: {MaxConcurrentRuns: 1}
       Command: {Name: glueetl, PythonVersion: "3", ScriptLocation: !Sub "s3://${Bucket}/rowhawk/job.py"}
       DefaultArguments:
-        --additional-python-modules: !Sub "s3://${Bucket}/rowhawk/rowhawk-0.1.0-py3-none-any.whl"
+        --additional-python-modules: !Sub "s3://${Bucket}/rowhawk/rowhawk-0.2.0-py3-none-any.whl"
         --mode: alone
         --control: !Sub "s3://${Bucket}/rowhawk/pipelines.csv"
         --config: !Sub "s3://${Bucket}/rowhawk/worker.toml"

@@ -21,6 +21,9 @@ redshift = ["redshift-connector"]
 snowflake = ["snowflake-connector-python"]
 bigquery = ["google-cloud-bigquery"]
 spark = ["pyspark>=3.5"]
+aws = ["boto3"]
+gcp = ["google-cloud-dataproc"]
+azure = ["azure-identity", "azure-mgmt-datafactory"]
 
 [project.urls]
 Homepage = "https://chetan864.github.io/rowhawk/"

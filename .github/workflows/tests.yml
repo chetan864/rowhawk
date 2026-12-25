@@ -21,7 +21,7 @@ jobs:
         with: {python-version: "${{ matrix.python }}"}
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: "17"}
-      - run: pip install -e ".[duckdb,postgres,snowflake]" "pyspark==${{ matrix.spark }}" setuptools pytest fakesnow
+      - run: pip install -e ".[duckdb,postgres,snowflake,aws]" "moto[glue]" "pyspark==${{ matrix.spark }}" setuptools pytest fakesnow
       - run: pytest -q
         env: {ROWHAWK_TEST_PG: "host=localhost user=postgres dbname=postgres"}
   iceberg:

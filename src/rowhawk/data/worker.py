@@ -35,6 +35,11 @@ def load_config(text):
     for name, c in cons.items():
         if c.get("type") not in KINDS:
             raise ConfigError(f"[connections.{name}] type must be one of: {', '.join(KINDS)}")
+        if "launch" in c:
+            from .launch import check_launch
+            problem = check_launch(c["launch"])
+            if problem:
+                raise ConfigError(f"[connections.{name}.launch] {problem}")
         price = c.get("price_per_hour", 0)
         if isinstance(price, bool) or not isinstance(price, (int, float)) or not 0 <= price < 100000:
             raise ConfigError(f"[connections.{name}] price_per_hour must be a number, for example 0.88")
@@ -47,7 +52,7 @@ def load_config(text):
 def settings(c):
     out = {}
     for k, v in c.items():
-        if k in ("type", "price_per_hour"):
+        if k in ("type", "price_per_hour", "launch"):
             continue
         if isinstance(v, str) and v.startswith("env:"):
             if not os.environ.get(v[4:]):

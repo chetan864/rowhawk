@@ -38,3 +38,29 @@ price_per_hour = 0            # look up your provider's price; RowHawk uses it t
 # raw_format = "parquet"
 # table_format = "parquet"    # "iceberg" for big tables
 # price_per_hour = 0.88
+#
+# Let "rowhawk launcher" start your own cloud's job when work is waiting. Pick one type:
+# [connections.lake.launch]
+# type = "aws-glue"
+# job = "rowhawk"
+# region = "ap-south-1"
+#
+# type = "databricks"
+# host = "https://my-workspace.cloud.databricks.com"
+# job_id = 123
+# token = "env:DATABRICKS_TOKEN"
+#
+# type = "gcp-dataproc"
+# project = "my-project"
+# region = "asia-south1"
+# main_file = "gs://my-bucket/rowhawk/job.py"
+#
+# type = "azure-data-factory"
+# subscription = "..."
+# resource_group = "my-group"
+# factory = "my-factory"
+# pipeline = "rowhawk"
+#
+# type = "http"               # any other system: RowHawk sends a POST to your address
+# url = "https://my-company.example.com/start-rowhawk"
+# token = "env:MY_CLOUD_TOKEN"

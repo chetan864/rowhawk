@@ -8,7 +8,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .. import __version__
-from ..spec import NAME, ControlError, parse_row
+from ..spec import FIELDS, NAME, ControlError, parse_row
 from ..sqlgen import DIALECTS, preview
 
 LIMIT = 2_000_000
@@ -71,20 +71,38 @@ ROUTES = [
     ("PUT", "/v1/budgets", "admin", "Set a monthly budget: {connection, monthly, action: warn or block}", _budget),
     ("POST", "/v1/worker/claim", "worker", "A data plane asks for work: {worker, connections}",
      lambda s, a, b: s.claim(str(b.get("worker") or "worker")[:100], _names(b.get("connections"), "connections"))),
+    ("POST", "/v1/worker/waiting", "worker", "What could start now, without taking it: {connections}",
+     lambda s, a, b: {"waiting": s.waiting(_names(b.get("connections"), "connections"))}),
     ("POST", "/v1/worker/tasks/{id}/heartbeat", "worker", "Still working: {lease}", lambda s, a, b: _held(s.heartbeat(a[0], b.get("lease")))),
     ("POST", "/v1/worker/tasks/{id}/report", "worker", "Finished: {lease, status, rows, seconds, cost, watermark, message}", lambda s, a, b: _held(s.report(a[0], b.get("lease"), b))),
 ]
 COMPILED = [(m, re.compile(re.sub(r"\{id\}", r"([A-Za-z0-9_]{1,100})", p) + r"\Z"), role, fn) for m, p, role, _, fn in ROUTES]
 
 
+_text, _list = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
+_row = {"type": "object", "properties": {f: _text for f in FIELDS}, "required": ["pipeline_id", "mode", "connection", "sources", "select_columns", "target", "load_type", "active"]}
+SENDS = {        # what each call needs, so that customers can generate a client in their own language
+    "PUT /v1/pipelines": ({"rows": {"type": "array", "items": _row}, "changed_by": _text}, ["rows"]),
+    "POST /v1/preview": ({"row": _row, "dialect": {"type": "string", "enum": list(DIALECTS)}}, ["row"]),
+    "POST /v1/runs": ({"pipelines": _list, "reload": {"type": "boolean"}}, []),
+    "PUT /v1/budgets": ({"connection": _text, "monthly": {"type": "number"}, "action": {"type": "string", "enum": ["warn", "block"]}, "changed_by": _text}, ["connection", "monthly"]),
+    "POST /v1/worker/claim": ({"worker": _text, "connections": _list}, ["connections"]),
+    "POST /v1/worker/waiting": ({"connections": _list}, ["connections"]),
+    "POST /v1/worker/tasks/{id}/heartbeat": ({"lease": _text}, ["lease"]),
+    "POST /v1/worker/tasks/{id}/report": ({"lease": _text, "status": {"type": "string", "enum": ["OK", "FAILED"]}, "rows": {"type": "integer"}, "seconds": {"type": "number"},
+                                           "cost": {"type": "number"}, "watermark": _text, "message": _text}, ["lease", "status", "rows"]),
+}
+
+
 def openapi():
     paths = {}
     for m, p, role, about, _ in ROUTES:
-        op = {"summary": about, "security": [{role: []}], "responses": {"200": {"description": "OK"}, "400": {"description": "The request needs a fix"}, "401": {"description": "Wrong or missing token"}}}
+        op = {"summary": about, "operationId": m.lower() + "_" + re.sub(r"[^a-z]+", "_", p[4:].replace("{id}", "one")).strip("_"), "security": [{role: []}], "responses": {"200": {"description": "OK"}, "400": {"description": "The request needs a fix"}, "401": {"description": "Wrong or missing token"}}}
         if "{id}" in p:
             op["parameters"] = [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}]
         if m != "GET":
-            op["requestBody"] = {"content": {"application/json": {"schema": {"type": "object"}}}}
+            fields, need = SENDS[f"{m} {p}"]
+            op["requestBody"] = {"required": bool(need), "content": {"application/json": {"schema": {"type": "object", "properties": fields, **({"required": need} if need else {})}}}}
         paths.setdefault(p, {})[m.lower()] = op
     return {"openapi": "3.0.3", "info": {"title": "RowHawk control plane", "version": __version__}, "paths": paths,
             "components": {"securitySchemes": {r: {"type": "http", "scheme": "bearer"} for r in ("admin", "worker")}}}
@@ -157,5 +175,5 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False):
                 super().log_message(fmt, *args)
 
     srv = ThreadingHTTPServer((host, port), Handler)
-    srv.daemon_threads = True
+    srv.daemon_threads, srv.store = True, store
     return srv

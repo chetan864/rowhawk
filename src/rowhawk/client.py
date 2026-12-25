@@ -48,6 +48,9 @@ class Client:
     def claim(self, worker, connections):
         return self.call("POST", "/v1/worker/claim", {"worker": worker, "connections": connections})
 
+    def waiting(self, connections):
+        return self.call("POST", "/v1/worker/waiting", {"connections": connections})["waiting"]
+
     def _yes(self, path, body):
         try:
             self.call("POST", path, body)

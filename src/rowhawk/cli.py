@@ -131,6 +131,10 @@ def cmd_serve(a):
     from .control.server import make_server
     from .control.store import Store
     srv = make_server(Store(a.db), os.environ.get("ROWHAWK_ADMIN_TOKEN"), os.environ.get("ROWHAWK_WORKER_TOKEN"), a.host, a.port)
+    if os.environ.get("ROWHAWK_WEBHOOK_URL"):
+        from .control.webhook import start
+        start(srv.store, os.environ["ROWHAWK_WEBHOOK_URL"], os.environ.get("ROWHAWK_WEBHOOK_SECRET"))
+        print("Finished runs are sent to ROWHAWK_WEBHOOK_URL")
     print(f"Control plane at http://{a.host}:{srv.server_port} (press Ctrl+C to stop)")
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         print("Other computers can reach it now. Put it behind HTTPS, because tokens travel with each call")
@@ -148,6 +152,22 @@ def cmd_worker(a):
         done = w.drain()
         return 1 if any(r.status != "OK" for _, r in done) else 0
     print(f"Data plane '{w.name}' is asking for work (press Ctrl+C to stop)")
+    try:
+        w.forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_launcher(a):
+    from .data.launch import Launcher
+    from .data.worker import load_config
+    cfg = load_config(pathlib.Path(a.config).read_text())
+    w = Launcher(Client.from_env(os.environ.get("ROWHAWK_URL") or cfg.get("control_url")), cfg)
+    if a.once:
+        started = w.step()
+        print("Started: " + ", ".join(started) if started else "No work is waiting, so nothing was started")
+        return 1 if w.failed else 0
+    print("The launcher starts your cloud jobs when work is waiting (press Ctrl+C to stop)")
     try:
         w.forever()
     except KeyboardInterrupt:
@@ -228,6 +248,9 @@ def main(argv=None):
     s = add("worker", cmd_worker, "Start a data plane")
     s.add_argument("--config", default="worker.toml")
     s.add_argument("--once", action="store_true", help="stop when there is no work left")
+    s = add("launcher", cmd_launcher, "Start your own cloud's jobs (Glue, Dataproc, Databricks, Data Factory) when work is waiting")
+    s.add_argument("--config", default="worker.toml")
+    s.add_argument("--once", action="store_true", help="look once, then stop: for a schedule")
     s = add("push", cmd_push, "Send a control table to the control plane")
     s.add_argument("control")
     s = add("trigger", cmd_trigger, "Start a run")

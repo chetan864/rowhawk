@@ -136,31 +136,48 @@ class Store:
             db.execute("UPDATE tasks SET status = 'SKIPPED', message = 'An earlier step failed', ended_at = ? "
                        "WHERE run_id = ? AND status = 'WAITING' AND ord > ?", (now(), t["run_id"], t["ord"]))
 
+    def _ready(self, db, connections):
+        """The waiting tasks of these connections that could start now. Stops the ones that are over budget."""
+        self._expire(db)
+        marks = ",".join("?" * len(connections))
+        for t in db.execute(f"SELECT * FROM tasks WHERE status = 'WAITING' AND connection IN ({marks}) ORDER BY rowid", connections).fetchall():
+            blocked = db.execute(
+                "SELECT 1 FROM tasks WHERE (run_id = ? AND ord < ? AND status IN ('WAITING','RUNNING')) "       # an earlier step
+                "OR (status = 'RUNNING' AND (pipeline_id = ? OR (connection = ? AND target = ?))) LIMIT 1",     # never two loads of one table
+                (t["run_id"], t["ord"], t["pipeline_id"], t["connection"], t["target"])).fetchone()
+            if blocked or db.execute("SELECT status FROM tasks WHERE task_id = ?", (t["task_id"],)).fetchone()[0] != "WAITING":
+                continue
+            if self._over(t["connection"]):
+                self._finish(db, t, "FAILED", 0, "", f"Budget: {t['connection']} has reached its monthly limit, so this did not run")
+                continue
+            yield t
+
+    def _count(self, db, connections):
+        return db.execute(f"SELECT COUNT(*) FROM tasks WHERE status = 'WAITING' AND connection IN ({','.join('?' * len(connections))})", connections).fetchone()[0]
+
+    def waiting(self, connections):
+        """What could start now, for a launcher that starts cloud machines only when there is work."""
+        with self._tx() as db:
+            out = {}
+            for t in self._ready(db, connections):
+                w = out.setdefault(t["connection"], {"connection": t["connection"], "run_id": t["run_id"], "pipelines": 0})
+                w["pipelines"] += 1
+            return list(out.values())
+
     def claim(self, worker, connections):
         with self._tx() as db:
-            self._expire(db)
-            marks = ",".join("?" * len(connections))
-            waiting = db.execute(f"SELECT * FROM tasks WHERE status = 'WAITING' AND connection IN ({marks}) ORDER BY rowid", connections).fetchall()
-            for t in waiting:
-                blocked = db.execute(
-                    "SELECT 1 FROM tasks WHERE (run_id = ? AND ord < ? AND status IN ('WAITING','RUNNING')) "       # an earlier step
-                    "OR (status = 'RUNNING' AND (pipeline_id = ? OR (connection = ? AND target = ?))) LIMIT 1",     # never two loads of one table
-                    (t["run_id"], t["ord"], t["pipeline_id"], t["connection"], t["target"])).fetchone()
-                if blocked:
-                    continue
-                if self._over(t["connection"]):
-                    self._finish(db, t, "FAILED", 0, "", f"Budget: {t['connection']} has reached its monthly limit, so this did not run")
-                    return {"task": None, "waiting": len(waiting) - 1}
-                row = json.loads(db.execute("SELECT row FROM pipelines WHERE id = ? AND version = ?", (t["pipeline_id"], t["version"])).fetchone()[0])
-                last = None if t["fresh"] else db.execute(
-                    "SELECT watermark FROM tasks WHERE pipeline_id = ? AND fingerprint = ? AND status = 'OK' AND watermark <> '' "
-                    "ORDER BY watermark DESC LIMIT 1", (t["pipeline_id"], t["fingerprint"])).fetchone()
-                since, lease = last[0] if last else None, secrets.token_hex(16)
-                db.execute("UPDATE tasks SET status = 'RUNNING', worker = ?, lease = ?, lease_until = ?, since = ?, started_at = ? WHERE task_id = ?",
-                           (worker, lease, self.clock() + self.lease_seconds, since, now(), t["task_id"]))
-                return {"task": {"task_id": t["task_id"], "run_id": t["run_id"], "pipeline_id": t["pipeline_id"], "row": row, "since": since,
-                                 "lease": lease, "lease_seconds": self.lease_seconds}, "waiting": len(waiting) - 1}
-            return {"task": None, "waiting": len(waiting)}
+            t = next(self._ready(db, connections), None)
+            if t is None:
+                return {"task": None, "waiting": self._count(db, connections)}
+            row = json.loads(db.execute("SELECT row FROM pipelines WHERE id = ? AND version = ?", (t["pipeline_id"], t["version"])).fetchone()[0])
+            last = None if t["fresh"] else db.execute(
+                "SELECT watermark FROM tasks WHERE pipeline_id = ? AND fingerprint = ? AND status = 'OK' AND watermark <> '' "
+                "ORDER BY watermark DESC LIMIT 1", (t["pipeline_id"], t["fingerprint"])).fetchone()
+            since, lease = last[0] if last else None, secrets.token_hex(16)
+            db.execute("UPDATE tasks SET status = 'RUNNING', worker = ?, lease = ?, lease_until = ?, since = ?, started_at = ? WHERE task_id = ?",
+                       (worker, lease, self.clock() + self.lease_seconds, since, now(), t["task_id"]))
+            return {"task": {"task_id": t["task_id"], "run_id": t["run_id"], "pipeline_id": t["pipeline_id"], "row": row, "since": since,
+                             "lease": lease, "lease_seconds": self.lease_seconds}, "waiting": self._count(db, connections)}
 
     def _held(self, db, task_id, lease):
         self._expire(db)
@@ -205,3 +222,20 @@ class Store:
         states = {t["status"] for t in tasks}
         state = "RUNNING" if states & {"WAITING", "RUNNING"} else "FAILED" if "FAILED" in states else "OK"
         return {"run_id": run_id, "status": state, "tasks": tasks}
+
+    # ---- telling other systems
+    def finished_unsent(self):
+        """Finished runs that the webhook hasn't sent yet. The first time it is turned on, old runs are left out."""
+        with self._tx() as db:
+            self._expire(db)
+            new = not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'sent'").fetchone()
+            db.execute("CREATE TABLE IF NOT EXISTS sent (run_id TEXT PRIMARY KEY, at TEXT, result TEXT)")
+            if new:
+                db.execute("INSERT INTO sent SELECT DISTINCT run_id, ?, 'before the webhook' FROM tasks WHERE run_id NOT IN "
+                           "(SELECT run_id FROM tasks WHERE status IN ('WAITING','RUNNING'))", (now(),))
+            return [r[0] for r in db.execute("SELECT run_id FROM tasks WHERE run_id NOT IN (SELECT run_id FROM sent) GROUP BY run_id "
+                                             "HAVING SUM(status IN ('WAITING','RUNNING')) = 0 ORDER BY MIN(rowid)")]
+
+    def mark_sent(self, run_id, result):
+        with self._tx() as db:
+            db.execute("INSERT OR REPLACE INTO sent VALUES (?,?,?)", (run_id, now(), result[:200]))
