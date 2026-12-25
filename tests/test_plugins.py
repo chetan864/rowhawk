@@ -203,3 +203,50 @@ def test_the_medallion_starter(tmp_path, monkeypatch, capsys):
     open("pipelines.csv", "w").write(text.replace("p=silver.products,p: o.product_id = p.product_id,,p.product_name", "p=raw.products,p: o.product_id = p.product_id,,p.product_name"))
     capsys.readouterr()
     assert cli.main(["check", "pipelines.csv"]) == 0 and "straight into gold" in capsys.readouterr().out
+
+
+def test_people_can_sign_in_through_an_add_on():
+    from rowhawk.control.server import Refused
+    seen = []
+
+    class Asha:
+        name = "asha"
+
+        def may(self, method, path):
+            return None if method == "GET" or path == "/v1/pipelines" else "You may only look"
+
+    def before(person, method, path, args, body):
+        if person and method == "PUT":
+            body["changed_by"] = person.name
+            if len(body.get("rows", [])) > 1:
+                raise Refused(202, "Waiting for a second person", waiting=7)
+    ext = plugins.Extension(sign_in=lambda t: Asha() if t == "asha-key" else None, before=before, after=lambda *a: seen.append((a[0] and a[0].name, *a[1:3])),
+                            raw={"GET /hello": lambda headers, query, body: (302, [("Location", "/x?" + query)], b"")})
+    from rowhawk.spec import read_csv
+    rows = read_csv(cli.SAMPLES / "pipelines.csv")
+    srv = make_server(Store(), ADMIN, WORK, port=0, quiet=True, extensions=[ext])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+
+    def refused(token, *call):
+        try:
+            Client(url, token).call(*call)
+        except ApiError as e:
+            return e.status, str(e)
+    try:
+        asha = Client(url, "asha-key")
+        assert asha.call("PUT", "/v1/pipelines", {"rows": rows[:1], "changed_by": "someone else"})["changed"]
+        assert asha.call("GET", "/v1/pipelines")["pipelines"][0]["changed_by"] == "asha"             # nobody can sign as another person
+        assert refused("asha-key", "PUT", "/v1/pipelines", {"rows": rows}) == (202, "Waiting for a second person")
+        assert refused("asha-key", "POST", "/v1/runs", {}) == (403, "You may only look")
+        assert refused("asha-key", "POST", "/v1/worker/claim", {})[0] == 403 and refused("asha-key", "GET", "/v1/agent/runs")[0] == 403
+        assert refused("wrong", "GET", "/v1/pipelines")[0] == 401 and refused(WORK, "GET", "/v1/pipelines")[0] == 403
+        assert Client(url, ADMIN).call("POST", "/v1/runs", {})["run_id"]
+        assert seen == [("asha", "PUT", "/v1/pipelines"), (None, "POST", "/v1/runs")]
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", srv.server_port)
+        c.request("GET", "/hello?a=1")
+        r = c.getresponse()
+        assert r.status == 302 and r.headers["Location"] == "/x?a=1"
+    finally:
+        srv.shutdown()

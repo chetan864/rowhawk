@@ -36,7 +36,10 @@ class Client:
                                      headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
         try:
             with self.opener.open(req, timeout=30) as r:
-                return json.loads(r.read() or b"{}")
+                got = json.loads(r.read() or b"{}")
+                if r.status == 202:                      # nothing is wrong, but it isn't done yet: it waits for an approval
+                    raise ApiError(202, got.get("message", "This is waiting for an approval"))
+                return got
         except urllib.error.HTTPError as e:
             try:
                 msg = json.loads(e.read())["error"]

@@ -17,6 +17,11 @@ class Extension:
     sends: dict = field(default_factory=dict)       # the same shape as control.server.SENDS
     pages: dict = field(default_factory=dict)       # path: (html, content security policy). Open to anyone, so never put data in one
     start: object = None                            # called once, when the server starts
+    # For people with their own sign-in. A person is an object with a name and may(method, path): None, or why not.
+    sign_in: object = None                          # sign_in(token): the person, or None if this add-on doesn't know the token
+    before: object = None                           # before(person, method, path, args, body), after the checks and before the call. May change body or raise Refused
+    after: object = None                            # after(person, method, path, args, body, answer), only for calls that change something
+    raw: dict = field(default_factory=dict)         # "GET /path": fn(headers, query, body) returns (status, headers, bytes). No token is checked, so check it yourself
 
 
 def load():
@@ -30,12 +35,16 @@ def load():
 
 
 def _say(name, e):
-    print(f"The add-on '{name}' could not start: {type(e).__name__}: {e}", file=sys.stderr)
+    print(f"The add-on '{name}' could not start: {type(e).__name__ if isinstance(e, BaseException) else "Error"}: {e}", file=sys.stderr)
 
 
 def ask(plug, hook, *args):
     """Call one hook of an add-on. If it breaks, say so and go on without it."""
     try:
         return getattr(plug, hook)(*args) if hasattr(plug, hook) else None
-    except (Exception, SystemExit) as e:
+    except SystemExit:
+        if hook == "control":                       # a wrong setting: say it and don't start, so that nobody works without the add-on's checks unnoticed
+            raise
+        _say(getattr(plug, "__name__", type(plug).__name__), "it stopped by itself")
+    except Exception as e:
         _say(getattr(plug, "__name__", type(plug).__name__), e)

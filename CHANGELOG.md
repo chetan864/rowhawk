@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.7.0
+For add-ons only; RowHawk works the same without any. An add-on can now recognise people with their own keys, check or hold a call before it happens, hear of each change, and answer web addresses of its own, such as for a company sign-in.
+
 ## 0.6.0
 New: `load_type` can be `merge_latest`. It keeps the newest row of each key, for sources that send every change as a new row. `rowhawk check` names the pipelines that read their whole source in every run.
 

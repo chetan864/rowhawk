@@ -19,9 +19,11 @@ LIMIT = 2_000_000
 
 
 class Refused(Exception):
-    def __init__(self, status, message):
+    """The answer when a call isn't done. A status under 400 isn't an error: 202 means that it waits, for example for an approval."""
+
+    def __init__(self, status, message, **more):
         super().__init__(message)
-        self.status = status
+        self.status, self.more = status, more
 
 
 def _names(value, what):
@@ -105,7 +107,7 @@ ROUTES = [
 
 
 def compiled(routes):
-    return [(m, re.compile(re.sub(r"\{id\}", r"([A-Za-z0-9_]{1,100})", p) + r"\Z"), role, fn) for m, p, role, _, fn in routes]
+    return [(m, re.compile(re.sub(r"\{id\}", r"([A-Za-z0-9_]{1,100})", p) + r"\Z"), role, fn, p) for m, p, role, _, fn in routes]
 
 
 _text, _list = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
@@ -150,10 +152,11 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
     if slack_secret and not slack_users:
         raise SystemExit("Set ROWHAWK_SLACK_USERS to the Slack member IDs that may use RowHawk, for example U012AB3CD,U045EF6GH")
     once = connect.Once()
-    routes, sends, pages = [*ROUTES, *(r for e in extensions for r in e.routes)], dict(SENDS), {}
+    routes, sends, pages, raws = [*ROUTES, *(r for e in extensions for r in e.routes)], dict(SENDS), {}, {}
     for e in extensions:
         sends.update(e.sends)
         pages.update(e.pages)
+        raws.update(e.raw)
     calls = compiled(routes)
     store.agent_may_run, store.agent_limit, store.alerts = agent_may_run, connect.Limit(), alerts
 
@@ -183,14 +186,28 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
                 return {"response_type": "ephemeral", "text": connect.slack_answer(store, raw, set(slack_users), store.agent_limit)}
             given = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip().encode()
             roles = [r for r, t in tokens.items() if hmac.compare_digest(given, t)]
-            if not roles:
+            person = None if roles or not given else next((p for p in (e.sign_in(given.decode(errors="replace")) for e in extensions if e.sign_in) if p), None)
+            if not roles and not person:
                 raise Refused(401, "Wrong or missing token")
-            for method, pattern, role, fn in calls:
+            for method, pattern, role, fn, name in calls:
                 m = pattern.match(path)
                 if m and method == self.command:
-                    if role not in roles:
+                    if person:
+                        no = "This call isn't for people. It needs its own token" if role != "admin" else person.may(method, name)
+                        if no:
+                            raise Refused(403, no)
+                    elif role not in roles:
                         raise Refused(403, f"This call needs the {role} token")
-                    return fn(store, m.groups(), self._body() if method != "GET" else {})
+                    body = self._body() if method != "GET" else {}
+                    hooks = [e for e in extensions if role == "admin"]
+                    for e in hooks:
+                        if e.before:
+                            e.before(person, method, name, m.groups(), body)
+                    answer = fn(store, m.groups(), body)
+                    for e in hooks:
+                        if e.after and method != "GET":
+                            e.after(person, method, name, m.groups(), body, answer)
+                    return answer
             raise Refused(404, "No such address. See /openapi.json")
 
         def _raw(self, limit=LIMIT):
@@ -222,14 +239,24 @@ def make_server(store, admin, worker, host="127.0.0.1", port=8080, quiet=False, 
             self.end_headers()
             self.wfile.write(data)
 
+        def _plain(self, status, headers, data):
+            self.send_response(status)
+            for k, v in [("Content-Length", str(len(data))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), *headers]:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
         def _go(self):
             try:
+                raw = raws.get(f"{self.command} {self.path.split('?')[0]}")
+                if raw:
+                    return self._plain(*raw(self.headers, self.path.partition("?")[2], self._raw(20_000) if self.command != "GET" else b""))
                 if self.command == "GET" and self.path.split("?")[0] in pages:
                     return self._page(*pages[self.path.split("?")[0]])
                 self._send(200, self._answer())
             except Refused as e:
                 self.close_connection = True
-                self._send(e.status, {"error": str(e)})
+                self._send(e.status, {"error" if e.status >= 400 else "message": str(e), **e.more})
             except ControlError as e:
                 self._send(400, {"error": str(e)})
             except Exception as e:

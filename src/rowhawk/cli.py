@@ -384,6 +384,8 @@ def main(argv=None):
         print(f"This file isn't there: {e.filename}", file=sys.stderr)
     except ApiError as e:
         print(str(e), file=sys.stderr)
+        if e.status == 202:
+            return 0
     except sqlite3.Error as e:
         print(f"The history file can't be used: {e}. Check --db: the path, its permissions, and that it is RowHawk's own file", file=sys.stderr)
     except (OSError, json.JSONDecodeError) as e:
