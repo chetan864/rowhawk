@@ -3,6 +3,10 @@
 ## 0.6.0
 New: `load_type` can be `merge_latest`. It keeps the newest row of each key, for sources that send every change as a new row. `rowhawk check` names the pipelines that read their whole source in every run.
 
+- An `append` never adds the same rows twice, even if the worker stops after the load and before its report. The start point is saved together with the rows.
+- `key` with "start a run": the same key never starts a second run, so a scheduler can safely try again.
+- `rowhawk init --medallion` makes a starter with raw (bronze), silver and gold tables. `rowhawk check` gives a tip when a pipeline skips a layer.
+
 Fixes found by our AI test agent, and by a test with 100 million rows.
 - Big loads into DuckDB need less memory. `memory_limit` in the connection's settings sets a limit, such as "4GB".
 - The report of source columns can't stop a result from being saved any more. With very wide or unusual sources, an append could load rows twice.

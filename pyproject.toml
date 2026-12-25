@@ -36,7 +36,7 @@ rowhawk = "rowhawk.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-rowhawk = ["samples/*", "samples/raw/*"]
+rowhawk = ["samples/*", "samples/raw/*", "samples/medallion/*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "rowhawk.__version__" }

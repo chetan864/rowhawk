@@ -1,0 +1,6 @@
+pipeline_id,mode,connection,sources,join_condition,filter_condition,select_columns,target,load_type,merge_keys,watermark_column,lookback_minutes,delete_condition,quality_checks,run_order,active
+silver_customers,ELT,warehouse,c=raw.customers,,,c.customer_id; TRIM(c.customer_name) AS customer_name; UPPER(c.city) AS city,silver.customers,full,,,,,not_null:customer_id; unique:customer_id,1,Y
+silver_products,ELT,warehouse,p=raw.products,,,p.product_id; p.product_name; p.price,silver.products,full,,,,,not_null:product_id; unique:product_id,1,Y
+silver_orders,ELT,warehouse,o=raw.orders,,,o.order_id; o.customer_id; o.product_id; o.quantity; o.updated_at,silver.orders,merge_latest,order_id,o.updated_at,1440,o.status = 'CANCELLED',not_null:customer_id; not_null:product_id,1,Y
+gold_sales_by_city,ELT,warehouse,o=silver.orders; c=silver.customers; p=silver.products,c: o.customer_id = c.customer_id | p: o.product_id = p.product_id,,c.city; SUM(o.quantity * p.price) AS total_amount; COUNT(*) AS orders,gold.sales_by_city,full,,,,,not_null:city; min_rows:1,2,Y
+gold_sales_by_product,ELT,warehouse,o=silver.orders; p=silver.products,p: o.product_id = p.product_id,,p.product_name; SUM(o.quantity) AS quantity; SUM(o.quantity * p.price) AS total_amount,gold.sales_by_product,full,,,,,not_null:product_name,2,Y

@@ -168,3 +168,38 @@ def test_a_duckdb_memory_limit(tmp_path):
     w = connect("duckdb", s)
     assert w.one("SELECT current_setting('memory_limit')").startswith("95") and w.one("SELECT current_setting('preserve_insertion_order')") is False
     w.close()
+
+
+def test_the_same_key_starts_one_run():
+    from rowhawk.control.store import Store
+    from rowhawk.spec import ControlError, read_csv
+    s = Store()
+    s.save(read_csv(cli.SAMPLES / "pipelines.csv"), "t")
+    a = s.start(key="2026-12-25")
+    assert s.start(key="2026-12-25") == a and s.start(["sales"], key="2026-12-25") == a and len(s.runs()) == 1
+    assert s.start(key="2026-12-26") != a and s.start() != s.start()
+    for bad in ("", "x" * 201, 5):
+        with pytest.raises(ControlError, match="key"):
+            s.start(key=bad)
+    with pytest.raises(ControlError):
+        s.start(["nope"], key="k")                                # a start that is refused doesn't use up its key
+    assert s.start(["sales"], key="k")
+    s.db.execute("UPDATE starts SET at = '2020-01-01'")
+    assert s.start(key="2026-12-25") != a
+
+
+def test_the_medallion_starter(tmp_path, monkeypatch, capsys):
+    duckdb = pytest.importorskip("duckdb")
+    assert cli.main(["init", str(tmp_path / "m"), "--medallion"]) == 0
+    monkeypatch.chdir(tmp_path / "m")
+    assert cli.main(["check", "pipelines.csv"]) == 0 and "layer" not in capsys.readouterr().out
+    for _ in range(2):
+        assert cli.main(["run", "pipelines.csv", "--load-raw", "raw"]) == 0
+    con = duckdb.connect("warehouse.duckdb")
+    assert con.execute("SELECT SUM(orders) FROM gold.sales_by_city").fetchone() == con.execute("SELECT COUNT(*) FROM silver.orders").fetchone()
+    assert con.execute("SELECT SUM(total_amount) FROM gold.sales_by_city").fetchone() == con.execute("SELECT SUM(total_amount) FROM gold.sales_by_product").fetchone()
+    con.close()
+    text = open("pipelines.csv").read()
+    open("pipelines.csv", "w").write(text.replace("p=silver.products,p: o.product_id = p.product_id,,p.product_name", "p=raw.products,p: o.product_id = p.product_id,,p.product_name"))
+    capsys.readouterr()
+    assert cli.main(["check", "pipelines.csv"]) == 0 and "straight into gold" in capsys.readouterr().out

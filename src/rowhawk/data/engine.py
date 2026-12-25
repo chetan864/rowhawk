@@ -1,4 +1,4 @@
-"""Run one pipeline with an engine. An engine has: newest, stage, check, load and close."""
+"""Run one pipeline with an engine. An engine has: newest, mark, stage, check, load and close."""
 import datetime as dt
 import json
 import re
@@ -80,6 +80,9 @@ def describe(p, engine, most=2000, room=400_000):
 def run_pipeline(p, engine, since=None, before_load=lambda: None):
     rows = 0
     try:
+        if p.load == "append":                               # the target itself knows best what it holds, so no row is added twice
+            loaded = engine.mark(p)
+            since = max(x for x in (since, loaded) if x) if since or loaded else None
         newest = engine.newest(p) if p.watermark else None
         next_start, note = start_of_next_run(p, newest, since)
         rows = engine.stage(p, since, newest)
@@ -90,7 +93,7 @@ def run_pipeline(p, engine, since=None, before_load=lambda: None):
             if broken:
                 raise QualityError("Quality check failed, target not changed: " + ", ".join(broken))
             before_load()
-            engine.load(p)
+            engine.load(p, next_start if p.load == "append" else None)
         return Result("OK", rows, next_start or since or "", note or ("Nothing new" if idle else ""))
     except QualityError as e:
         return Result("FAILED", rows, "", str(e), str(e))

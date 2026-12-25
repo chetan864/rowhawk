@@ -41,7 +41,7 @@ def load_raw(folder, path):
     """For the demo: put the sample CSV files in DuckDB as raw tables."""
     import duckdb
     con = duckdb.connect(str(path))
-    con.execute("CREATE SCHEMA IF NOT EXISTS raw; CREATE SCHEMA IF NOT EXISTS mart;")
+    con.execute("CREATE SCHEMA IF NOT EXISTS raw; CREATE SCHEMA IF NOT EXISTS mart; CREATE SCHEMA IF NOT EXISTS silver; CREATE SCHEMA IF NOT EXISTS gold;")
     for f in sorted(pathlib.Path(folder).glob("*.csv")):
         if not NAME.match(f.stem):
             raise ControlError(f"{f.name}: use only letters, numbers and _ in the file name, because it becomes a table name")
@@ -52,12 +52,16 @@ def load_raw(folder, path):
 def cmd_init(a):
     out = pathlib.Path(a.folder)
     out.mkdir(parents=True, exist_ok=True)
+    near = SAMPLES / "medallion" if a.medallion else SAMPLES
     for name in ("pipelines.csv", "worker.toml", "catalog.csv", "raw"):
         if (out / name).exists():
             raise SystemExit(f"{out / name} is already there, so nothing was changed. Use another folder")
-    shutil.copy(SAMPLES / "pipelines.csv", out)
-    shutil.copy(SAMPLES / "worker.toml", out)
-    shutil.copy(SAMPLES / "catalog.csv", out)
+    shutil.copy(near / "pipelines.csv", out)
+    shutil.copy(near / "catalog.csv", out)
+    settings = (SAMPLES / "worker.toml").read_text(encoding="utf-8")
+    if a.medallion:
+        settings = settings.replace('read = ["raw.*", "mart.*"]', 'read = ["raw.*", "silver.*", "gold.*"]').replace('write = ["mart.*"]', 'write = ["silver.*", "gold.*"]')
+    (out / "worker.toml").write_text(settings, encoding="utf-8")
     shutil.copytree(SAMPLES / "raw", out / "raw")
     print(f"Made {out}/pipelines.csv (your control table), worker.toml (your settings), catalog.csv (owners and labels) and raw/ (sample data)")
 
@@ -103,12 +107,31 @@ def cmd_demo(a):
 def cmd_check(a):
     pipes = check_set(read_csv(a.control))
     print(f"All good: {len(pipes)} active pipelines")
-    table([{"order": p.order, "pipeline": p.id, "mode": p.mode, "connection": p.connection, "target": p.target, "load": p.load} for p in pipes],
+    table([{"order": p.order, "pipeline": p.id, "mode": p.mode, "connection": p.connection, "target": p.target, "load": "merge_latest" if p.latest else p.load} for p in pipes],
           ["order", "pipeline", "mode", "connection", "target", "load"])
     whole = [p.id for p in pipes if p.load == "full" and not p.group_by]
     if whole:
         print(f"\nTip: {', '.join(whole)} {'reads' if len(whole) == 1 else 'read'} the whole source in every run. That's fine for a small table. "
               "For a big one, use merge with merge_keys and a watermark_column, so only new and changed rows are read")
+    for tip in layer_tips(pipes):
+        print(f"\nTip: {tip}")
+
+
+LAYERS = {"landing": 1, "raw": 1, "bronze": 1, "silver": 2, "gold": 3}
+
+
+def layer_tips(pipes):
+    """Only for people who name their schemas after the layers of a medallion design. Nothing is refused."""
+    out = []
+    for p in pipes:
+        to = LAYERS.get(p.target.split(".")[0].lower(), 0)
+        for t in sorted(set(p.sources.values())):
+            of = LAYERS.get(t.split(".")[0].lower(), 0)
+            if to and of > to:
+                out.append(f"{p.id} reads {t} and writes {p.target}, which is a layer back. Data should move from raw to silver to gold")
+            elif to == 3 and of == 1:
+                out.append(f"{p.id} reads {t} straight into gold. Clean it in a silver table first, so that every gold table uses the same clean rows")
+    return out
 
 
 def cmd_sql(a):
@@ -203,7 +226,7 @@ def cmd_push(a):
 
 def cmd_trigger(a):
     c = Client.from_env(a.url)
-    run = c.call("POST", "/v1/runs", {"pipelines": a.pipeline or None, "reload": a.reload})["run_id"]
+    run = c.call("POST", "/v1/runs", {"pipelines": a.pipeline or None, "reload": a.reload, **({"key": a.key} if a.key else {})})["run_id"]
     if not a.wait:
         print(f"Started run {run}. A data plane picks it up when it next asks for work")
         return 0
@@ -289,7 +312,9 @@ def main(argv=None):
         s.set_defaults(fn=fn)
         return s
     add("demo", cmd_demo, "See both planes work on made-up data")
-    add("init", cmd_init, "Make a starter control table and settings file").add_argument("folder")
+    s = add("init", cmd_init, "Make a starter control table and settings file")
+    s.add_argument("folder")
+    s.add_argument("--medallion", action="store_true", help="a starter with layers: raw (bronze), silver and gold")
     add("check", cmd_check, "Check a control table without running it").add_argument("control")
     s = add("sql", cmd_sql, "Show the SQL without running it")
     s.add_argument("control")
@@ -317,6 +342,7 @@ def main(argv=None):
     s = add("push", cmd_push, "Send a control table to the control plane")
     s.add_argument("control")
     s = add("trigger", cmd_trigger, "Start a run")
+    s.add_argument("--key", help="a name for this start, such as a date. The same key never starts a second run, so a retry is safe")
     s.add_argument("--pipeline", action="append")
     s.add_argument("--reload", action="store_true")
     s.add_argument("--wait", action="store_true")

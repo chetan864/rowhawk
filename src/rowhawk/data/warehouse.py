@@ -33,12 +33,18 @@ class Warehouse:
         low = [c.lower() for c, _ in got]                   # Postgres can have both Name and name in one table
         return {c if low.count(c.lower()) > 1 else c.lower(): str(t).lower() for c, t in got}
 
-    def load(self, p):
-        for sql in sqlgen.create_sql(p, self.dialect):
+    def mark(self, p):
+        """What an append has loaded so far, or None if that isn't known or the target was emptied."""
+        if not self.columns(sqlgen.mark_table(p)) or not self.columns(p.target) or not self.one(f"SELECT COUNT(*) FROM (SELECT 1 AS x FROM {p.target} LIMIT 1) AS t"):
+            return None
+        return self.one(f"SELECT MAX(mark) FROM {sqlgen.mark_table(p)}")
+
+    def load(self, p, mark=None):
+        for sql in sqlgen.create_sql(p, self.dialect) + ([sqlgen.create_mark_sql(p, self.dialect)] if mark else []):
             self.run(sql)
         self.run("BEGIN")
         try:
-            for sql in sqlgen.load_sql(p, self.dialect):
+            for sql in sqlgen.load_sql(p, self.dialect, mark):
                 self.run(sql)
             self.run("COMMIT")
         except Exception:
@@ -67,7 +73,17 @@ class BigQuery(Warehouse):
     def columns(self, table):
         return {f.name.lower(): str(f.field_type).lower() for f in self.con.get_table(table).schema}
 
-    def load(self, p):
+    def mark(self, p):
+        for table in (sqlgen.mark_table(p), p.target):
+            try:
+                self.con.get_table(table)
+            except Exception as e:
+                if getattr(e, "code", None) != 404:
+                    raise
+                return None
+        return super().mark(p)
+
+    def load(self, p, mark=None):
         try:
             self.con.get_table(p.target)
         except Exception as e:
@@ -75,7 +91,9 @@ class BigQuery(Warehouse):
                 raise
             for sql in sqlgen.create_sql(p, "bigquery"):
                 self.run(sql)
-        self.run(";\n".join(["BEGIN TRANSACTION", *sqlgen.load_sql(p, "bigquery"), "COMMIT TRANSACTION"]) + ";")
+        if mark:
+            self.run(sqlgen.create_mark_sql(p, "bigquery"))
+        self.run(";\n".join(["BEGIN TRANSACTION", *sqlgen.load_sql(p, "bigquery", mark), "COMMIT TRANSACTION"]) + ";")
         self.run(f"DROP TABLE IF EXISTS {sqlgen.stage_name(p, 'bigquery')}")
 
 

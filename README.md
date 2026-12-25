@@ -73,6 +73,24 @@ rowhawk trigger --wait
 | run_order | lower numbers run first | `1` |
 | active | `Y` or `N` | `Y` |
 
+### Safe to run again
+
+A run that is repeated, or that broke in the middle, doesn't repeat rows. `merge`, `merge_latest` and `full` give the same table each time. An `append` saves its start point in the same step as its rows, in a small table named `rowhawk_mark_...` next to the target (on Spark, in the table's own files). So it knows what it has loaded, even if the worker stopped before it could report, or if you start with a new control plane. Empty the target, and it starts again from the control plane's last point.
+
+Starting a run is safe to repeat too, if your scheduler sends a key: `rowhawk trigger --key 2026-12-25`, or `{"key": "2026-12-25"}` with `POST /v1/runs`. The same key gives the same run back for 30 days.
+
+### Bronze, silver and gold
+
+If your team uses the medallion design, name the schemas after the layers. RowHawk does the rest with what it has: `run_order` puts the layers in order, quality checks stop bad rows between them, and labels follow the data from one layer to the next.
+
+```
+rowhawk init my-project --medallion
+cd my-project
+rowhawk run pipelines.csv --load-raw raw
+```
+
+The raw tables are the bronze layer: the data as it arrived. Silver holds clean rows without duplicates, and gold holds the totals that people use. `rowhawk check` gives a tip if a pipeline skips a layer or goes back one. It is only a tip: for a few small tables, two layers are enough.
+
 ### Full or incremental?
 
 RowHawk does both. You choose for each pipeline, in `load_type`.

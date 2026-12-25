@@ -1,0 +1,11 @@
+connection,table,column,class,owner,purpose
+warehouse,raw.customers,,internal,Sales team,To deliver orders
+warehouse,raw.customers,customer_name,confidential,,Personal name
+warehouse,raw.orders,,internal,Sales team,To deliver orders
+warehouse,raw.products,,public,Product team,Price list
+warehouse,silver.customers,,internal,Data team,Clean customers
+warehouse,silver.customers,customer_name,confidential,,Personal name
+warehouse,silver.orders,,internal,Data team,Clean orders
+warehouse,silver.products,,internal,Data team,Clean products
+warehouse,gold.sales_by_city,,internal,Finance team,City totals
+warehouse,gold.sales_by_product,,internal,Finance team,Product totals

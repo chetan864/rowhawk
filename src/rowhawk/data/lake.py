@@ -34,13 +34,17 @@ class Lake:
 
     def current(self, table):
         """The live version folder of a table that RowHawk wrote, or None."""
+        live = self._pointer(table)
+        return f"{self._folder(table)}/{live['version']}" if live else None
+
+    def _pointer(self, table):
         fs, path = self._fs(self._folder(table) + "/current.json")
         if not fs.exists(path):
             return None
         stream = fs.open(path)
         text = self.spark._jvm.org.apache.commons.io.IOUtils.toString(stream, "UTF-8")
         stream.close()
-        return f"{self._folder(table)}/{json.loads(text)['version']}"
+        return json.loads(text)
 
     def read(self, table):
         if self.iceberg:
@@ -78,11 +82,23 @@ class Lake:
     def check(self, p, kind, value):
         return self.spark.sql(sqlgen.check_sql(p, kind, value, sqlgen.stage_name(p, "spark"))).first()[0]
 
-    def load(self, p):
+    def mark(self, p):
+        """What an append has loaded so far, or None if that isn't known or the target was emptied."""
+        if not self.iceberg:
+            live = self._pointer(p.target) or {}
+            return live.get("mark") if live.get("id") == p.fingerprint else None
+        name = self._name(p.target)
+        if not self.spark.catalog.tableExists(name) or not self.spark.table(name).limit(1).count():
+            return None
+        first = [r[1] for r in self.spark.sql(f"SHOW TBLPROPERTIES {name}").collect() if r[0] == f"rowhawk.{p.fingerprint}"]
+        later = [r[0] for r in self.spark.sql(f"SELECT summary['rowhawk.{p.fingerprint}'] FROM {name}.snapshots").collect() if r[0]]
+        return max(first + later, default=None)
+
+    def load(self, p, mark=None):
         rows = self.df.where(f"{DELETED} = 0") if p.delete_when else self.df
         rows = rows.select(*p.names)
         if self.iceberg:
-            return self._load_iceberg(p, rows)
+            return self._load_iceberg(p, rows, mark)
         live = self.current(p.target)
         if live and p.load != "full":
             before = self.spark.read.parquet(live)
@@ -93,16 +109,17 @@ class Lake:
         rows.write.parquet(f"{self._folder(p.target)}/{version}")
         fs, path = self._fs(self._folder(p.target) + "/current.json")
         stream = fs.create(path, True)
-        stream.write(bytearray(json.dumps({"version": version}), "utf-8"))
+        stream.write(bytearray(json.dumps({"version": version, **({"mark": mark, "id": p.fingerprint} if mark else {})}), "utf-8"))
         stream.close()
 
-    def _load_iceberg(self, p, rows):
+    def _load_iceberg(self, p, rows, mark):
         name, staged = self._name(p.target), sqlgen.stage_name(p, "spark")
         if not self.spark.catalog.tableExists(name):
             self.spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {name.rsplit('.', 1)[0]}")
-            return rows.writeTo(name).using("iceberg").create()
+            new = rows.writeTo(name).using("iceberg")
+            return (new.tableProperty(f"rowhawk.{p.fingerprint}", mark) if mark else new).create()
         if p.load == "append":
-            return rows.writeTo(name).append()
+            return rows.writeTo(name).option(f"snapshot-property.rowhawk.{p.fingerprint}", mark).append()        # saved together with the rows
         if p.load == "full":
             from pyspark.sql.functions import lit
             return rows.writeTo(name).overwrite(lit(True))

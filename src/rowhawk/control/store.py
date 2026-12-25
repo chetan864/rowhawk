@@ -35,6 +35,7 @@ class Store:
                 rows INT, watermark TEXT, message TEXT, seconds REAL DEFAULT 0, cost REAL DEFAULT 0, created_at TEXT, started_at TEXT, ended_at TEXT);
             CREATE TABLE IF NOT EXISTS catalog (version INTEGER PRIMARY KEY, rows TEXT, changed_by TEXT, changed_at TEXT);
             CREATE TABLE IF NOT EXISTS budgets (connection TEXT PRIMARY KEY, monthly REAL, action TEXT, changed_by TEXT, changed_at TEXT);
+            CREATE TABLE IF NOT EXISTS starts (key TEXT PRIMARY KEY, run_id TEXT, at TEXT);
             CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status);
             CREATE INDEX IF NOT EXISTS tasks_pipeline ON tasks (pipeline_id, fingerprint, status);
         """)
@@ -183,9 +184,18 @@ class Store:
         return next((c for c in self.costs() if c["connection"] == connection and c["state"] == "over" and c["action"] == "block"), None)
 
     # ---- runs
-    def start(self, only=None, reload=False):
-        """Queue the active pipelines, or only the named ones. reload reads everything again from the start."""
+    def start(self, only=None, reload=False, key=None):
+        """Queue the active pipelines, or only the named ones. reload reads everything again from the start.
+
+        key is any text that names this start. The same key again within 30 days gives the same run back, and starts nothing."""
+        if key is not None and (not isinstance(key, str) or not 1 <= len(key) <= 200):
+            raise ControlError("key must be a text of 1 to 200 characters")
         with self._tx() as db:
+            if key:
+                db.execute("DELETE FROM starts WHERE at < ?", ((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).isoformat(timespec="seconds"),))
+                old = db.execute("SELECT run_id FROM starts WHERE key = ?", (key,)).fetchone()
+                if old:
+                    return old[0]
             table = {p["id"]: p for p in self.pipelines()}
             rows, bad = self._sound({i: p["row"] for i, p in table.items()})
             every = pipes = check_set(list(rows.values()))
@@ -214,6 +224,8 @@ class Store:
                     self._finish(db, t, "FAILED", 0, "", ("This row needs a fix. " + bad[t["pipeline_id"]])[:300])
                 elif t["pipeline_id"] in stop and db.execute("SELECT status FROM tasks WHERE task_id = ?", (t["task_id"],)).fetchone()[0] == "WAITING":
                     self._finish(db, t, "FAILED", 0, "", ("Governance: " + stop[t["pipeline_id"]])[:300])
+            if key:
+                db.execute("INSERT INTO starts VALUES (?,?,?)", (key, run_id, now()))
             return run_id
 
     def _expire(self, db):

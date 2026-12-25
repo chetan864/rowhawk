@@ -115,8 +115,19 @@ def merge_sql(p, target, staged):
             + f"\nWHEN NOT MATCHED{live} THEN INSERT ({cols}) VALUES ({', '.join('s.' + n for n in p.names)})")
 
 
-def load_sql(p, dialect):
-    """Runs in one transaction: other people see the old rows or the new rows, never a mix."""
+def mark_table(p):
+    """A table with one value: the newest row that an append has loaded. It sits next to the target."""
+    return f"{p.target.split('.')[0]}.rowhawk_mark_{p.fingerprint}"
+
+
+def create_mark_sql(p, dialect):
+    return f"CREATE TABLE IF NOT EXISTS {mark_table(p)} (mark {'STRING' if dialect == 'bigquery' else 'VARCHAR(64)'})"
+
+
+def load_sql(p, dialect, mark=None):
+    """Runs in one transaction: other people see the old rows or the new rows, never a mix.
+
+    mark is saved in the same transaction, so an append always knows what it has loaded, also when its report got lost."""
     staged, cols, table = stage_name(p, dialect), ", ".join(p.names), p.target.split(".")[1]
     out = []
     if p.load == "full":
@@ -126,6 +137,8 @@ def load_sql(p, dialect):
     elif p.load == "merge":
         out.append(f"DELETE FROM {p.target} USING {staged} AS rowhawk_new WHERE " + " AND ".join(f"{table}.{k} = rowhawk_new.{k}" for k in p.keys))
     out.append(f"INSERT INTO {p.target} ({cols}) SELECT {cols} FROM {staged}" + (f" WHERE {DELETED} = 0" if p.delete_when else ""))
+    if mark:                                                 # it was checked to be a date or a time
+        out += [f"DELETE FROM {mark_table(p)}" + (" WHERE TRUE" if dialect == "bigquery" else ""), f"INSERT INTO {mark_table(p)} (mark) VALUES ('{mark}')"]
     return out
 
 

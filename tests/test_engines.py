@@ -96,3 +96,21 @@ def test_merge_latest_keeps_the_newest_row_of_each_key(lab):
     assert lab.run(**kind) and lab.rows()[1] == (104, "ASHA", 1600)
     lab.add("111,1,10,1,PAID,2026-12-24 09:00:00", "111,1,10,7,PAID,2026-12-24 09:00:00")            # which one is right?
     assert not lab.run(**kind) and "merge_keys_unique" in lab.task["message"] and len(lab.rows()) == 3
+
+
+def test_append_is_safe_when_the_report_is_lost(lab):
+    """The rows are loaded, then the worker dies before it can report. The next run must not add them again."""
+    kind = dict(load_type="append", merge_keys="", delete_condition="", filter_condition="o.status <> 'CANCELLED'")
+    count = lambda: len(lab.rows())  # noqa: E731
+    assert lab.run(**kind)
+    first = count()
+    lost = "UPDATE tasks SET status = 'FAILED', watermark = '', rows = 0"
+    lab.store.db.execute(lost)
+    assert lab.run(**kind) and lab.task["message"] == "Nothing new" and count() == first
+    lab.add("120,1,10,1,PAID,2026-12-23 09:00:00")
+    assert lab.run(**kind) and count() == first + 1
+    lab.store.db.execute(lost)
+    lab.add("121,1,10,1,PAID,2026-12-23 10:00:00")
+    assert lab.run(**kind) and count() == first + 2
+    lab.store.db.execute("DELETE FROM tasks")                    # a new control plane
+    assert lab.run(**kind) and count() == first + 2
