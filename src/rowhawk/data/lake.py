@@ -101,12 +101,7 @@ class Lake:
         if p.load == "full":
             from pyspark.sql.functions import lit
             return rows.writeTo(name).overwrite(lit(True))
-        cols = ", ".join(p.names)
-        live = f" AND s.{DELETED} = 0" if p.delete_when else ""
-        gone = f"WHEN MATCHED AND s.{DELETED} = 1 THEN DELETE " if p.delete_when else ""
-        self.spark.sql(f"MERGE INTO {name} AS t USING {staged} AS s ON " + " AND ".join(f"t.{k} = s.{k}" for k in p.keys) + " " + gone
-                       + "WHEN MATCHED THEN UPDATE SET " + ", ".join(f"t.{n} = s.{n}" for n in p.names)
-                       + f" WHEN NOT MATCHED{live} THEN INSERT ({cols}) VALUES ({', '.join('s.' + n for n in p.names)})")
+        self.spark.sql(sqlgen.merge_sql(p, name, staged))
 
     def close(self):
         if self.df is not None:

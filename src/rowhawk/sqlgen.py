@@ -89,6 +89,15 @@ def create_sql(p, dialect):
     return [f"CREATE TABLE IF NOT EXISTS {p.target} AS {empty}"]
 
 
+def merge_sql(p, target, staged):
+    """One MERGE command, for BigQuery and for Iceberg tables on Spark."""
+    cols = ", ".join(p.names)
+    live, gone = (f" AND s.{DELETED} = 0", f"WHEN MATCHED AND s.{DELETED} = 1 THEN DELETE\n") if p.delete_when else ("", "")
+    return (f"MERGE INTO {target} AS t USING {staged} AS s ON " + " AND ".join(f"t.{k} = s.{k}" for k in p.keys) + "\n" + gone
+            + "WHEN MATCHED THEN UPDATE SET " + ", ".join(f"{n} = s.{n}" for n in p.names)
+            + f"\nWHEN NOT MATCHED{live} THEN INSERT ({cols}) VALUES ({', '.join('s.' + n for n in p.names)})")
+
+
 def load_sql(p, dialect):
     """Runs in one transaction: other people see the old rows or the new rows, never a mix."""
     staged, cols, table = stage_name(p, dialect), ", ".join(p.names), p.target.split(".")[1]
@@ -96,7 +105,7 @@ def load_sql(p, dialect):
     if p.load == "full":
         out.append(f"DELETE FROM {p.target}" + (" WHERE TRUE" if dialect == "bigquery" else ""))
     elif p.load == "merge" and dialect == "bigquery":
-        out.append(f"DELETE FROM {p.target} AS t WHERE EXISTS (SELECT 1 FROM {staged} AS s WHERE " + " AND ".join(f"t.{k} = s.{k}" for k in p.keys) + ")")
+        return [merge_sql(p, p.target, staged)]
     elif p.load == "merge":
         out.append(f"DELETE FROM {p.target} USING {staged} AS s WHERE " + " AND ".join(f"{table}.{k} = s.{k}" for k in p.keys))
     out.append(f"INSERT INTO {p.target} ({cols}) SELECT {cols} FROM {staged}" + (f" WHERE {DELETED} = 0" if p.delete_when else ""))
