@@ -1,0 +1,18 @@
+name: bigquery
+on: [push, pull_request]
+permissions: {contents: read}
+jobs:
+  bigquery:
+    name: BigQuery (local stand-in)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - run: docker run -d --name bq -p 9050:9050 ghcr.io/goccy/bigquery-emulator:latest --project=test --log-level=error && sleep 5
+      - run: pip install -e ".[duckdb,bigquery]" pytest
+      - run: timeout 300 pytest -q -x -k bigquery
+        env: {ROWHAWK_TEST_BIGQUERY: "http://localhost:9050"}
+      - if: failure()
+        run: docker logs bq 2>&1 | tail -30

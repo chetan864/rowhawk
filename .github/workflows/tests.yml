@@ -36,17 +36,6 @@ jobs:
       - run: pip install -e ".[duckdb]" "pyspark==3.5.6" setuptools pytest
       - run: pytest -q -k iceberg
         env: {ROWHAWK_TEST_ICEBERG: "org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.10.0"}
-  bigquery:
-    name: BigQuery (local stand-in)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with: {python-version: "3.12"}
-      - run: docker run -d -p 9050:9050 ghcr.io/goccy/bigquery-emulator:latest --project=test --log-level=error && sleep 5
-      - run: pip install -e ".[duckdb,bigquery]" pytest
-      - run: timeout 600 pytest -q -k bigquery
-        env: {ROWHAWK_TEST_BIGQUERY: "http://localhost:9050"}
   computers:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

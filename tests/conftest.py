@@ -70,7 +70,10 @@ class Lab:
                 from google.auth.credentials import AnonymousCredentials
                 from google.cloud import bigquery
                 from rowhawk.data.warehouse import BigQuery
-                return BigQuery(bigquery.Client("test", credentials=AnonymousCredentials(), client_options=ClientOptions(api_endpoint=os.environ["ROWHAWK_TEST_BIGQUERY"])))
+                client = bigquery.Client("test", credentials=AnonymousCredentials(), client_options=ClientOptions(api_endpoint=os.environ["ROWHAWK_TEST_BIGQUERY"]))
+                ask = client.query
+                client.query = lambda sql: ask(sql, retry=None, job_retry=None, timeout=20)      # show the first error, don't retry for ten minutes
+                return BigQuery(client)
             e = real(name)
             if kind == "redshift":
                 e.dialect = "redshift"
