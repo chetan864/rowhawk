@@ -55,8 +55,13 @@ class BigQuery(Warehouse):
         return next(iter(self.run(sql)))[0]
 
     def load(self, p):
-        for sql in sqlgen.create_sql(p, "bigquery"):
-            self.run(sql)
+        try:
+            self.con.get_table(p.target)
+        except Exception as e:
+            if getattr(e, "code", None) != 404:
+                raise
+            for sql in sqlgen.create_sql(p, "bigquery"):
+                self.run(sql)
         self.run(";\n".join(["BEGIN TRANSACTION", *sqlgen.load_sql(p, "bigquery"), "COMMIT TRANSACTION"]) + ";")
         self.run(f"DROP TABLE IF EXISTS {sqlgen.stage_name(p, 'bigquery')}")
 
